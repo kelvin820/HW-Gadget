@@ -1170,7 +1170,7 @@ async def find(args):
         has = want in e["uuids"]
         # A gadget in SAFE mode advertises as "SAFE-<product>-<tail>" with no
         # UUIDs: found by name, for safe.off and SMP recovery.
-        safe = e["name"].startswith("SAFE-")
+        safe = e["name"].startswith(("SAFE-", "DBG-"))   # DBG-: the BLE debug image (main/boot_mode.h)
         if has or ((gadget_name(e["name"]) or safe) and args.address is None):
             hits.append((addr, e["name"], e["rssi"], has, e.get("link_flags")))
     return hits

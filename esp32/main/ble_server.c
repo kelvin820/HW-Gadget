@@ -1288,7 +1288,11 @@ static void start_advertising(void) {
         memset(&adv, 0, sizeof(adv));
         adv.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
         const char *tail = strncmp(s_device_name, "MuseGadget-", 11) == 0 ? s_device_name + 11 : s_device_name;
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE
+        snprintf(safe_name, sizeof(safe_name), "DBG-%s", tail);   // the BLE debug image (main/boot_mode.h)
+#else
         snprintf(safe_name, sizeof(safe_name), "SAFE-%s", tail);
+#endif
         name = safe_name;
         rotate = false;
         show_other = false;

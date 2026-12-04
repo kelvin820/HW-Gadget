@@ -54,6 +54,7 @@ set(GADGET_SRCS
     "pairing_signer_policy.c"
     "pairing_transcript.c"
     "factory_test.c"
+    "boot_mode.c"
 )
 
 if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)

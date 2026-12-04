@@ -5842,7 +5842,7 @@ void mg_ble_init(const mg_ble_platform_t *platform)
         .haptics = s_platform.vibrate != NULL,
         .haptic_actuator = s_platform.haptic_motor ? s_platform.haptic_actuator : NULL,
         .assistant = s_platform.assistant_state != NULL,
-#if CONFIG_MUSE_GADGET_AUTOMATION || CONFIG_MUSE_GADGET_TEST_BUILD
+#if CONFIG_MUSE_GADGET_AUTOMATION || CONFIG_MUSE_GADGET_TEST_BUILD || CONFIG_MUSE_BLE_DEBUG_IMAGE
         .bench_streams = true,   /* bench, automation and lab tools stream to a set-up gadget unproven, with the bench
                                   * override on */
 #endif
@@ -5993,7 +5993,13 @@ void mg_ble_init(const mg_ble_platform_t *platform)
     ops.video_begin = op_video_begin;
     ops.video_end = op_video_end;
 #endif
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE
+    /* The BLE debug image (main/boot_mode.h) is open to any central and has no token proof: it never reads the
+     * standard image's proof key and can't clear its setup (no proof_clear), so the Muse pairing survives. */
+    if (false) {
+#else
     if (s_platform.proof_key && s_platform.proof_clear) {
+#endif
         ops.proof_key = op_proof_key;
         ops.set_up = op_set_up;
         ops.proof_clear = op_proof_clear;
@@ -6005,8 +6011,10 @@ void mg_ble_init(const mg_ble_platform_t *platform)
      * proof, on every build; without a proof key nothing can match, so nothing goes. The bench switch
      * (bench.out, automation, off at every boot; over the Nordic UART for its own connection only) is the
      * only way around it. */
+#if !CONFIG_MUSE_BLE_DEBUG_IMAGE
     cfg.output_proof = true;
-#if !CONFIG_MUSE_GADGET_TEST_BUILD && !CONFIG_MUSE_GADGET_AUTOMATION
+#endif
+#if !CONFIG_MUSE_GADGET_TEST_BUILD && !CONFIG_MUSE_GADGET_AUTOMATION && !CONFIG_MUSE_BLE_DEBUG_IMAGE
     cfg.proof_inputs = true;   /* haptic_play and the owner's content reads wait for the proof on a set-up gadget */
 #endif
 #if !MG_NO_PERSON

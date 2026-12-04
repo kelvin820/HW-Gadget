@@ -3418,6 +3418,9 @@ static void start_ble_setup_server_if_needed(void) {
 #else
     bool safe_identity = false;
 #endif
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE
+    safe_identity = true;   // the debug image's own identity (run_ble_debug): nothing the Muse app reconnects to
+#endif
     ble_server_set_safe_identity(safe_identity || ble_server_bench_safe_identity_take());
     ble_server_start(identity_ble_name(), &cb);
     muse_boot_mark("ble_started");
@@ -4208,6 +4211,38 @@ static void __attribute__((noreturn)) run_safe_bluetooth_only(void) {
 }
 #endif
 
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE
+// The BLE debug image (main/boot_mode.h), in the OTA slot beside the standard
+// Muse image. The Muse UI runs as usual, but Wi-Fi, the Muse session, the
+// tunnel and OTA never start, and the setup the standard image keeps in NVS
+// is never read, cleared or written: no setup window, no proof key, no
+// unpair. BLE advertises under another identity (a random address, the name
+// DBG-<tail>, no Muse UUIDs), so the Muse app's saved reconnect never lands
+// here; any musegadgets central (mg_ble_client.py, the debug app) connects by
+// name and gets the talk button's audio with no token proof.
+static void __attribute__((noreturn)) run_ble_debug(void) {
+    ESP_LOGW(TAG, "BLE DEBUG image: Wi-Fi and Muse stay off; >bootmode=muse returns to the Muse image");
+    if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
+        ESP_LOGW(TAG, "esp_ota_mark_app_valid_cancel_rollback failed");
+    }
+    s_setup_stage = "debug";
+    start_ble_setup_server_if_needed();   // under the DBG- identity
+    log_banner(esp_app_get_description());
+    stack_monitor_t stack = STACK_MONITOR_INIT;
+    for (unsigned tick = 0;; tick++) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (tick % 30) continue;
+        ESP_LOGI(HEARTBEAT_TAG, "hb t=%llds DEBUG ble-only client=%s int=%uK/%uK min=%uK psram=%uK",
+                 esp_timer_get_time() / 1000000, mg_ble_connected() ? "connected" : "none",
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+        stack_monitor_record(&stack);
+    }
+}
+#endif
+
 void app_run(void) {
     cJSON_Hooks hooks = { .malloc_fn = psram_malloc, .free_fn = free };
     cJSON_InitHooks(&hooks);
@@ -4299,6 +4334,9 @@ void app_run(void) {
     heap_snapshot("after config+id");
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
     run_ble_standalone();
+#endif
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE
+    run_ble_debug();   // before Wi-Fi and before anything reads or clears the Muse setup
 #endif
 #if CONFIG_MUSE_BOOTGUARD && CONFIG_MUSE_GADGET_BLE_AUDIO && !CONFIG_MUSE_GADGET_BLE_STANDALONE
     if (muse_bootguard_mode() == MUSE_BOOT_SAFE) {

@@ -90,6 +90,17 @@ menu "Muse Gadget BLE audio (musegadgets protocol)"
             Push-to-talk goes to the connected client, else to the offline
             queue, else it's refused.
 
+    config MUSE_BLE_DEBUG_IMAGE
+        bool "BLE debug image (second OTA slot, no Wi-Fi, no Muse)"
+        default n
+        help
+            Builds the BLE debug image that sits in the other OTA slot beside
+            the standard Muse image (main/boot_mode.h; >bootmode=debug|muse on
+            the console switches). Wi-Fi, the Muse session and its setup are
+            never started or touched, so the standard image's pairing
+            survives. Push-to-talk audio goes to any connected musegadgets
+            central with no token proof: a debug tool, open to anyone in range.
+
     config MUSE_GADGET_BLE_SESSION
         bool "The gadget's own VM session over BLE (device session)"
         depends on MUSE_GADGET_BLE_STANDALONE

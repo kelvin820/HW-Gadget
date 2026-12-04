@@ -18,6 +18,7 @@
 #include "muse_local_press.h"
 #include "muse_restart.h"
 #include "sdk_token_console.h"
+#include "boot_mode.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -119,6 +120,7 @@ done:
 }
 
 bool sdk_token_console_command(const char *line) {
+    if (boot_mode_console(line)) return true;
     if (proxy_command(line)) return true;
     if (!strcmp(line, "version")) {
         // The web flasher reads the version back before it says Done.

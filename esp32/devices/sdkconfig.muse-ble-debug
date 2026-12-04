@@ -1,0 +1,24 @@
+# The BLE debug image (main/boot_mode.h): built for the board's second OTA
+# slot (ota_1) beside the standard Muse image in ota_0. Load after the board's
+# own overlay:
+#   SDKCONFIG_DEFAULTS=...;devices/sdkconfig.muse-<board>;devices/sdkconfig.muse-ble-debug
+# The talk button's audio goes over musegadgets BLE to any central (no token
+# proof, no Muse setup); Wi-Fi and the Muse session stay off. >bootmode=muse
+# on the console boots the standard image again.
+CONFIG_MUSE_GADGET_BLE_AUDIO=y
+CONFIG_MUSE_BLE_DEBUG_IMAGE=y
+# The musegadgets buffers and app task stacks in PSRAM, as in the gadget profile.
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+CONFIG_MUSE_STACKS_IN_PSRAM=y
+# One 251-byte link-layer packet per full write (see the gadget profile).
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+# Both watchdogs, as cmake/validate_config.cmake requires of every musegadgets BLE build.
+CONFIG_ESP_INT_WDT=y
+CONFIG_ESP_INT_WDT_TIMEOUT_MS=1500
+CONFIG_ESP_INT_WDT_CHECK_CPU1=y
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=15
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
