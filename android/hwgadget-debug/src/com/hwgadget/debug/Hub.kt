@@ -1,5 +1,8 @@
 package com.hwgadget.debug
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Handler
@@ -50,6 +53,45 @@ object Hub : GadgetBle.Listener {
     /** Live monitoring: the turn's audio to headphones as it comes. */
     lateinit var monitor: Monitor
         private set
+    /** The phone-side mic chain (Dsp.kt) for playback, export and (if monitorDsp) live monitoring. Raw is kept. */
+    var dsp = DspSettings()
+        set(v) {
+            field = v
+            prefs.edit().putString("dsp", v.encode()).apply()
+        }
+    /** The box's mic pair (debug image, box.mic): "both" averaged, "0" or "1" that mic alone. Sent on each connect. */
+    /** Each mic slot's level (dBFS) and the mix in use, from the box's "box?" reply; null until one comes. */
+    var micLevels by mutableStateOf<Triple<String, Float, Float>?>(null)
+        private set
+
+    /** Asks the box for its mic levels (the 设备 page's meter, a few times a second). */
+    fun pollMicLevels() {
+        if (ble.isReady) ble.console("box?", quiet = true)
+    }
+
+    private val micLine = Regex("""box mic=(\w+) l0=(-?[\d.]+) l1=(-?[\d.]+)""")
+
+    private fun onConsoleLine(line: String) {
+        val m = micLine.find(line)
+        if (m != null) {
+            micLevels = Triple(m.groupValues[1], m.groupValues[2].toFloat(), m.groupValues[3].toFloat())
+            return
+        }
+        log("box: ${line.substringAfter(": ", line).take(120)}")
+    }
+
+    var boxMic = "both"
+        set(v) {
+            field = v
+            prefs.edit().putString("box_mic", v).apply()
+            if (ble.isReady) ble.console("box.mic $v")
+        }
+    var monitorDsp = false
+        set(v) {
+            field = v
+            prefs.edit().putBoolean("mon_dsp", v).apply()
+        }
+
     /** Loopback delay measurement (Latency.kt); monitoring pauses while it runs. */
     lateinit var latency: Latency
         private set
@@ -60,20 +102,27 @@ object Hub : GadgetBle.Listener {
         val app = ctx.applicationContext
         prefs = app.getSharedPreferences("hwgadget", Context.MODE_PRIVATE)
         recDir = File(app.filesDir, "recordings")
+        Talk.init(app)
         ble = GadgetBle(app, this)
+        ble.onConsoleLine = ::onConsoleLine
         monitor = Monitor(app)
         latency = Latency(app) { text ->
             text.lines().forEach { log(it) }
             ui?.onLatency(text)
         }
         micGain = prefs.getInt("mic_gain", 50)
+        dsp = DspSettings.decode(prefs.getString("dsp", null))
+        monitorDsp = prefs.getBoolean("mon_dsp", false)
+        boxMic = prefs.getString("box_mic", "both") ?: "both"
         ble.bitrateKbps = prefs.getInt("bitrate", 32)
+        ble.captureRate = prefs.getInt("rate", 16000)
         loadRecordings()
     }
 
-    fun setBitrate(kbps: Int) {
+    fun setFormat(rate: Int, kbps: Int) {
+        ble.captureRate = rate
         ble.bitrateKbps = kbps
-        prefs.edit().putInt("bitrate", kbps).apply()
+        prefs.edit().putInt("bitrate", kbps).putInt("rate", rate).apply()
         ble.applyCaptureFormat()
     }
 
@@ -90,17 +139,23 @@ object Hub : GadgetBle.Listener {
         }
     }
 
-    private fun save(prefix: String, c: Capture, wall: Double, offline: Boolean): Recording? {
-        val pcm = c.samples()
+    private fun save(prefix: String, c: Capture, wall: Double, offline: Boolean): Recording? =
+        saveRecording(prefix, c.samples(), c.fmt.rate,
+            c.fmt.toString() + if (offline) "" else " · mic ${if (boxMic == "both") "avg" else boxMic}",
+            wall, c.frames, c.peakDb, offline)
+
+    /** A take from any source (the box, the phone's mic) into the recordings. */
+    fun saveRecording(prefix: String, pcm: ShortArray, rate: Int, format: String, wall: Double, frames: Int,
+                      peakDb: Double, offline: Boolean): Recording? {
         if (pcm.isEmpty()) return null
         val stamp = SimpleDateFormat("MMdd_HHmmss", Locale.US).format(Date())
         var f = File(recDir, "${prefix}_$stamp.wav")
         var k = 2
         while (f.exists()) f = File(recDir, "${prefix}_${stamp}_${k++}.wav")
-        Wav.write(f, pcm, c.fmt.rate)
-        val r = Recording(f, c.fmt.rate, pcm.size, c.fmt.toString(), wall, c.frames, c.peakDb, micGain, offline)
+        Wav.write(f, pcm, rate)
+        val r = Recording(f, rate, pcm.size, format, wall, frames, peakDb, micGain, offline)
         prefs.edit().putString("meta_" + f.name,
-            listOf(r.format, wall, c.frames, c.peakDb, micGain, if (offline) "offline" else "live").joinToString("|"))
+            listOf(r.format, wall, frames, peakDb, micGain, if (offline) "offline" else "live").joinToString("|"))
             .apply()
         recordings.add(0, r)
         ui?.onRecordings(r)
@@ -124,6 +179,7 @@ object Hub : GadgetBle.Listener {
     override fun onGesture(down: Boolean) {
         if (down) {
             abortClip("a live turn")
+            Talk.stopPlayback()   // the user talks over the reply: stop it
             capturing = true
             capture = null   // its change_data_type comes next
             ui?.onCaptureStart()
@@ -140,9 +196,16 @@ object Hub : GadgetBle.Listener {
             val c = Capture(fmt)
             if (!c.decodable) log("can't decode $fmt")
             if (latency.active) {
-                c.onPcm = { pcm, n -> latency.feed(pcm, n) }
+                c.onPcm = { pcm, n -> latency.feed(pcm, n, fmt.rate) }
             } else {
-                c.onPcm = { pcm, n -> monitor.write(pcm, n) }
+                // The chain adds ~35 ms (the noise suppressor's window, the limiter's look-ahead).
+                val chain = if (monitorDsp && dsp.anyOn) Dsp.Chain(fmt.rate, dsp) else null
+                // Live mode: the take also goes to the model as it's spoken.
+                val live = Talk.liveBegin("box", fmt.rate, fmt.toString())
+                c.onPcm = { pcm, n ->
+                    if (chain == null) monitor.write(pcm, n) else chain.process(pcm, n).let { monitor.write(it, it.size) }
+                    if (live) Talk.liveAudio(pcm, n, fmt.rate)
+                }
                 monitor.start(fmt.rate)?.let { log(it) }
             }
             capture = c
@@ -158,6 +221,7 @@ object Hub : GadgetBle.Listener {
         val c = capture
         capturing = false
         capture = null
+        Talk.liveStop()   // first: the model starts its answer while the take is saved
         ble.endTurn()
         monitor.endTurn()?.let { log(it) }
         latency.turnEnded()
@@ -171,6 +235,7 @@ object Hub : GadgetBle.Listener {
                 else "Saved %.2f s, %d frames%s".format(r.seconds, c.frames,
                     if (c.badNotifications > 0) ", ${c.badNotifications} bad notifications" else ""))
             if (r != null) log("utterance: %.2f s audio in %.2f s wall, %d frames, %d B".format(r.seconds, wall, c.frames, c.bytes))
+            if (r != null) Talk.onRecording(r, "box")
         }
         if (clipsPending) main.postDelayed({ fetchClips() }, 500)
     }
@@ -294,6 +359,8 @@ object Hub : GadgetBle.Listener {
     override fun onReady(name: String, captureFormats: String) {
         if (captureFormats.isNotEmpty()) log("board captures: $captureFormats")
         ble.setMicGain(micGain)
+        Talk.prewarm()
+        if (!ble.console("box.mic $boxMic")) log("this box has no console: mic mode stays at its default")
         main.postDelayed({ fetchClips() }, 800)
     }
 
@@ -301,7 +368,7 @@ object Hub : GadgetBle.Listener {
 
     fun log(line: String) {
         logLines.addLast(line)
-        while (logLines.size > 8) logLines.removeFirst()
+        while (logLines.size > 40) logLines.removeFirst()
         ui?.onLog(line)
     }
 }

@@ -49,6 +49,10 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
     private var gatt: BluetoothGatt? = null
     private var control: BluetoothGattCharacteristic? = null
     private var data: BluetoothGattCharacteristic? = null
+    private var nusRx: BluetoothGattCharacteristic? = null
+    /** Lines the box's console sends back (Nordic UART TX), on the main thread. */
+    var onConsoleLine: ((String) -> Unit)? = null
+    private val consoleBuf = StringBuilder()
     private val ops = ArrayDeque<() -> Unit>()
     private var busy = false
     private var scanning = false
@@ -65,6 +69,8 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
 
     /** LC3 bitrate for push-to-talk turns (capture_bitrate_kbps), sent at every connect. */
     var bitrateKbps = 32
+    /** Capture rate (capture_sample_rate): 16000, or 24000 where the box lists it. */
+    var captureRate = 16000
 
     val isWanted get() = wanted
     val isReady get() = ready
@@ -158,6 +164,7 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
         gatt = null
         control = null
         data = null
+        nusRx = null
         ready = false
         connected = false
         synchronized(ops) {
@@ -229,11 +236,25 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
 
     fun setMicGain(level: Int) = send(Mg.CMD_SET_MIC_GAIN, level.coerceIn(1, 100))
 
+    /** A line to the box's text console (Nordic UART); false if this box has none. */
+    fun console(line: String, quiet: Boolean = false): Boolean {
+        val c = nusRx ?: return false
+        val v = line.toByteArray()
+        enqueue {
+            val g = gatt
+            if (g == null || g.writeCharacteristic(c, v, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) != 0) opDone()
+        }
+        if (!quiet) log("-> $line")
+        return true
+    }
+
     fun applyCaptureFormat() {
         if (!ready) return
+        // The rate alone first: a box that doesn't list it refuses just that (invalid_value), not the codec too.
+        send(Mg.CMD_SET_SETTINGS, Mg.SET_CAPTURE_RATE, captureRate and 0xff, captureRate shr 8)
         send(Mg.CMD_SET_SETTINGS, Mg.SET_AUDIO_CODEC, Mg.TYPE_LC3,
             Mg.SET_CAPTURE_BITRATE, bitrateKbps and 0xff, bitrateKbps shr 8)
-        log("-> codec LC3, $bitrateKbps kb/s")
+        log("-> codec LC3 ${captureRate / 1000} kHz, $bitrateKbps kb/s")
     }
 
     /** Ends the turn on the board's face: responding, then done (mgcommands.h, Assistant state). */
@@ -278,9 +299,11 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
                 main.post { state("No musegadgets service on this device", true) }
                 return
             }
+            nusRx = g.getService(Mg.NUS)?.getCharacteristic(Mg.NUS_RX)
+            val nusTx = g.getService(Mg.NUS)?.getCharacteristic(Mg.NUS_TX)
             control = svc.getCharacteristic(Mg.CONTROL)
             data = svc.getCharacteristic(Mg.DATA)
-            for (c in listOfNotNull(control, data)) {
+            for (c in listOfNotNull(control, data, nusTx)) {
                 enqueue {
                     g.setCharacteristicNotification(c, true)
                     val d = c.getDescriptor(Mg.CCCD)
@@ -299,6 +322,21 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
             if (c.uuid == Mg.DATA) {
                 listener.onData(value)
+                return
+            }
+            if (c.uuid == Mg.NUS_TX) {
+                val text = value.decodeToString()
+                main.post {
+                    consoleBuf.append(text)
+                    while (true) {
+                        val k = consoleBuf.indexOf("\n")
+                        if (k < 0) break
+                        val line = consoleBuf.substring(0, k).trim()
+                        consoleBuf.delete(0, k + 1)
+                        if (line.isNotEmpty()) onConsoleLine?.invoke(line)
+                    }
+                    if (consoleBuf.length > 1024) consoleBuf.setLength(0)
+                }
                 return
             }
             if (value.isEmpty()) return

@@ -1,0 +1,155 @@
+package com.hwgadget.debug
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/** The box: link, capture format and gain, live monitoring and its delay, the log. */
+@Composable
+fun DeviceScreen() {
+    val ctx = LocalContext.current
+    val ble = Hub.ble
+    val formats = listOf(16000 to 32, 16000 to 48, 16000 to 64, 16000 to 96, 24000 to 64, 24000 to 96)
+    var fmt by remember { mutableStateOf(ble.captureRate to ble.bitrateKbps) }
+    var gain by remember { mutableFloatStateOf(Hub.micGain.toFloat()) }
+    val mon = Hub.monitor
+    var monOn by remember { mutableStateOf(mon.enabled) }
+    var monVol by remember { mutableFloatStateOf(mon.volume.toFloat()) }
+    var monOut by remember { mutableStateOf(mon.outputLabel ?: "System default") }
+    var monDsp by remember { mutableStateOf(Hub.monitorDsp) }
+    val outs = remember { Talk.outputs().map { it.label } }
+    var wanted by remember { mutableStateOf(ble.isWanted) }
+    var boxMic by remember { mutableStateOf(Hub.boxMic) }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+        Text("设备", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 12.dp))
+
+        Section("连接") {
+            Text(UiState.stateText, style = MaterialTheme.typography.bodyLarge)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button({
+                    if (ble.isWanted) GadgetService.stop(ctx) else GadgetService.start(ctx)
+                    wanted = !wanted
+                }) { Text(if (wanted) "断开" else "连接") }
+                OutlinedButton({
+                    GadgetService.start(ctx)
+                    ble.rescan()
+                    wanted = true
+                }) { Text("重新扫描") }
+            }
+            if (UiState.formatInfo.isNotEmpty()) Text(UiState.formatInfo, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        Section("采集（盒子 → 手机）") {
+            Picker("编码", fmt, formats, { (r, k) -> "LC3 ${r / 1000} kHz · $k kb/s" }) {
+                fmt = it
+                Hub.setFormat(it.first, it.second)
+            }
+            Text("24 kHz 保留到 12 kHz 的高频（气音）；码率越高高频保留越完整。", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("麦克风增益：${gain.toInt()}（50 = 盒子的默认值）", style = MaterialTheme.typography.bodyLarge)
+            Slider(gain, { gain = it }, valueRange = 1f..100f, onValueChangeFinished = { Hub.micGain = gain.toInt() })
+        }
+
+        Section("盒子端处理（在盒子上跑，录音和离线片段都套用）") {
+            Picker("麦克风", boxMic, listOf("both", "0", "1"), {
+                when (it) { "both" -> "两颗平均"; "0" -> "只用 1 号（slot 0）"; else -> "只用 2 号（slot 1）" }
+            }) {
+                boxMic = it
+                Hub.boxMic = it
+            }
+            MicMeter()
+            Text("即时切换（20 ms 淡入淡出）。电平是切换「之前」每颗麦克风各自的音量：用手指压住一颗，它的条会掉下去，" +
+                "就知道哪颗是 1 号。盒子重开机会回到两颗平均，App 连上时会再送一次。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        Section("耳机实时监听") {
+            SwitchRow("说话时把盒子的声音播到耳机", monOn) {
+                monOn = it
+                mon.enabled = it
+            }
+            Text("音量 ${monVol.toInt()} %（超过 100 % 会放大）", style = MaterialTheme.typography.bodyMedium)
+            Slider(monVol, {
+                monVol = it
+                mon.volume = it.toInt()
+            }, valueRange = 0f..200f)
+            Picker("播放到", monOut, outs) {
+                monOut = it
+                mon.outputLabel = it
+            }
+            SwitchRow("监听也经过处理链", monDsp, "多约 35 ms 延迟") {
+                monDsp = it
+                Hub.monitorDsp = it
+            }
+            OutlinedButton({
+                if (!ble.isReady) toast(ctx, "先连接盒子") else Hub.latency.arm(mon.outputLabel)
+            }) { Text("测量延迟") }
+            Text(UiState.latency.ifEmpty { "播放提示音让盒子听，算出整条路径的延迟。按下后按住盒子按键约 7 秒，盒子靠近输出、保持安静。" },
+                style = MaterialTheme.typography.bodySmall)
+        }
+
+        Section("日志") {
+            Text(UiState.log.takeLast(20).joinToString("\n").ifEmpty { "（无）" }, fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp, lineHeight = 14.sp)
+        }
+    }
+}
+
+/** Each mic slot's live level from the box (asked four times a second while this page shows), the slot in use marked. */
+@Composable
+private fun MicMeter() {
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        while (true) {
+            Hub.pollMicLevels()
+            kotlinx.coroutines.delay(250)
+        }
+    }
+    val lv = Hub.micLevels
+    if (lv == null) {
+        Text("电平：等盒子回报…（需要新版盒子固件）", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+    val (mode, l0, l1) = lv
+    for ((i, db) in listOf(l0, l1).withIndex()) {
+        val used = mode == "both" || mode == "board" || mode == i.toString()
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("${i + 1} 号", style = MaterialTheme.typography.bodyMedium,
+                color = if (used) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+            androidx.compose.material3.LinearProgressIndicator(
+                progress = { ((db + 80f) / 80f).coerceIn(0f, 1f) },   // -80 .. 0 dBFS
+                modifier = Modifier.weight(1f).height(10.dp),
+                color = if (used) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                drawStopIndicator = {})
+            Text("%.0f dB".format(db), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+                modifier = Modifier.width(56.dp))
+        }
+    }
+    Text("差 %+.1f dB · 正在用：%s".format(l0 - l1, when (mode) { "0" -> "1 号"; "1" -> "2 号"; else -> "两颗平均" }),
+        style = MaterialTheme.typography.bodySmall)
+}

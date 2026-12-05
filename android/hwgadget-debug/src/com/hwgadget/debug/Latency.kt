@@ -28,7 +28,10 @@ class Latency(ctx: Context, private val report: (String) -> Unit) {
     private val player = Player(ctx)
     private val rate = 16000
     private val block = 160   // 10 ms
-    private val template = chirp()
+    private val template = chirp(rate)
+    /** The box's audio may come at another rate (24 kHz): the chirp it should hear, at that rate. */
+    private var rxRate = rate
+    private var rxTemplate = template
 
     @Volatile var active = false
         private set
@@ -127,8 +130,13 @@ class Latency(ctx: Context, private val report: (String) -> Unit) {
     }
 
     /** The box's decoded audio (BLE binder thread). */
-    fun feed(pcm: ShortArray, n: Int) {
+    fun feed(pcm: ShortArray, n: Int, r: Int) {
         if (!active) return
+        if (r != rxRate) synchronized(lock) {
+            rxRate = r
+            rxTemplate = chirp(r)
+            rx = ShortArray(r * 12)
+        }
         val now = System.nanoTime()
         synchronized(lock) {
             if (rxN + n > rx.size) return
@@ -232,6 +240,8 @@ class Latency(ctx: Context, private val report: (String) -> Unit) {
 
     /** Sample indexes where a chirp starts: normalised cross-correlation peaks, at least 400 ms apart. */
     private fun findChirps(x: ShortArray): List<Int> {
+        val template = rxTemplate
+        val rate = rxRate
         val m = template.size
         if (x.size < m) return emptyList()
         var tE = 0.0
@@ -261,7 +271,7 @@ class Latency(ctx: Context, private val report: (String) -> Unit) {
     }
 
     /** A 25 ms rising chirp, 700 Hz to 3.5 kHz, Hann-windowed: easy to find in the box's audio, hard to fake. */
-    private fun chirp(): ShortArray {
+    private fun chirp(rate: Int): ShortArray {
         val n = rate * 25 / 1000
         val f0 = 700.0
         val f1 = 3500.0

@@ -7,6 +7,10 @@ object Mg {
     val SERVICE: UUID = UUID.fromString("65E6635D-174A-4AF0-805E-D1EDED7C2A63")
     val CONTROL: UUID = UUID.fromString("732CE4AB-9F36-4F11-9147-0BAC4FCE97C4")
     val DATA: UUID = UUID.fromString("5B84AFDF-3B31-4FEF-89E6-514A4A97ABB3")
+    /** Nordic UART: the box's text console (the debug image's "box.<module> <value>" audio controls). */
+    val NUS: UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+    val NUS_RX: UUID = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
+    val NUS_TX: UUID = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
     val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
     /** The BLE debug image advertises as DBG-<tail> (esp32/main/ble_server.c). */
