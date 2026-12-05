@@ -1,6 +1,7 @@
 package com.hwgadget.debug
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -11,17 +12,22 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import java.util.ArrayDeque
 
 /**
- * One musegadgets BLE connection (mgcommands.h, Connection flow): scan, connect, MTU, subscribe to Control and Data,
- * request_status, then push-to-talk on with the chosen capture format. Every GATT operation goes through one queue
- * (Android runs one at a time). Callbacks reach the listener on the main thread, except onData, which runs on the
- * binder thread in arrival order.
+ * One musegadgets BLE connection (mgcommands.h, Connection flow): scan once to find the board, then remember it
+ * and keep it: after a drop the phone waits for it with autoConnect (the board advertises fast for 30 s after a
+ * talk press with no phone), so a press reconnects it in well under a second, screen locked or not, as long as the
+ * service holds the process. Every GATT operation goes through one queue. Listener callbacks run on the main
+ * thread, except onData (the binder thread, in arrival order).
  */
 @SuppressLint("MissingPermission")
 class GadgetBle(private val ctx: Context, private val listener: Listener) {
@@ -33,11 +39,13 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
         fun onFormat(fmt: AudioFormat)
         fun onData(payload: ByteArray)   // binder thread
         fun onStopMic()
+        fun onAudioQueue(payload: ByteArray)
         fun onLog(line: String)
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+    private val prefs = ctx.getSharedPreferences("hwgadget", Context.MODE_PRIVATE)
     private var gatt: BluetoothGatt? = null
     private var control: BluetoothGattCharacteristic? = null
     private var data: BluetoothGattCharacteristic? = null
@@ -45,35 +53,66 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
     private var busy = false
     private var scanning = false
     private var ready = false
-    var deviceName = ""
+    /** The user wants the board connected: reconnect after every drop until disconnect(). */
+    private var wanted = false
+    private var featuresSeen = false
+    private var captureList = ""
+    var connected = false
         private set
+    var deviceName = prefs.getString("dev_name", "") ?: ""
+        private set
+    private var deviceAddr = prefs.getString("dev_addr", null)
 
     /** LC3 bitrate for push-to-talk turns (capture_bitrate_kbps), sent at every connect. */
     var bitrateKbps = 32
 
-    val isConnected get() = gatt != null
+    val isWanted get() = wanted
+    val isReady get() = ready
 
+    /** Bluetooth off drops the pending autoConnect with it: start over when it's back on. */
+    private val adapterCb = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            when (i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
+                BluetoothAdapter.STATE_TURNING_OFF -> {
+                    stopScan()
+                    gatt?.close()
+                    reset()
+                    if (wanted) state("Bluetooth is off: waiting for it", false)
+                }
+                BluetoothAdapter.STATE_ON -> if (wanted && gatt == null) {
+                    log("Bluetooth back on: waiting for the board")
+                    connect()
+                }
+            }
+        }
+    }
+
+    init {
+        ctx.registerReceiver(adapterCb, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+    }
+
+    /** Connect to the remembered board (autoConnect: whenever it's in range), or scan for one the first time. */
     fun connect() {
+        wanted = true
         if (gatt != null || scanning) return
-        prepare()
-        val scanner = adapter?.bluetoothLeScanner
-        if (scanner == null || !adapter.isEnabled) {
+        if (adapter == null || !adapter.isEnabled) {
             state("Bluetooth is off", false)
             return
         }
-        scanning = true
-        state("Scanning for ${Mg.DEBUG_NAME_PREFIX}… (board in debug mode?)", false)
-        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-        scanner.startScan(null, settings, scanCb)
-        main.postDelayed({
-            if (scanning) {
-                stopScan()
-                state("No ${Mg.DEBUG_NAME_PREFIX} board found. Is it on and in debug mode?", false)
-            }
-        }, 15000)
+        val addr = deviceAddr
+        if (addr != null) waitFor(remote(addr)) else scan()
+    }
+
+    /** Forget the remembered board and scan for one again. */
+    fun rescan() {
+        disconnect()
+        deviceAddr = null
+        prefs.edit().remove("dev_addr").apply()
+        connect()
     }
 
     fun disconnect() {
+        wanted = false
         stopScan()
         gatt?.let {
             it.disconnect()
@@ -83,11 +122,44 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
         state("Disconnected", false)
     }
 
+    private fun remote(addr: String): BluetoothDevice =
+        if (Build.VERSION.SDK_INT >= 34) adapter.getRemoteLeDevice(addr, BluetoothDevice.ADDRESS_TYPE_RANDOM)
+        else adapter.getRemoteDevice(addr)
+
+    /** autoConnect: Android connects as soon as the board advertises, with no timeout. */
+    private fun waitFor(dev: BluetoothDevice) {
+        prepare()
+        state("Waiting for ${deviceName.ifEmpty { dev.address }} (press the talk button to wake it)…", false)
+        gatt = dev.connectGatt(ctx, true, gattCb, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    private fun scan() {
+        val scanner = adapter?.bluetoothLeScanner ?: return
+        prepare()
+        scanning = true
+        state("Scanning for ${Mg.DEBUG_NAME_PREFIX}… (board in debug mode?)", false)
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        scanner.startScan(null, settings, scanCb)
+        main.postDelayed({
+            if (scanning) {
+                stopScan()
+                wanted = false
+                state("No ${Mg.DEBUG_NAME_PREFIX} board found. Is it on and in debug mode?", false)
+            }
+        }, 15000)
+    }
+
+    private fun prepare() {
+        featuresSeen = false
+        captureList = ""
+    }
+
     private fun reset() {
         gatt = null
         control = null
         data = null
         ready = false
+        connected = false
         synchronized(ops) {
             ops.clear()
             busy = false
@@ -109,6 +181,8 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
             if (!scanning) return
             stopScan()
             deviceName = name
+            deviceAddr = result.device.address
+            prefs.edit().putString("dev_name", name).putString("dev_addr", deviceAddr).apply()
             state("Connecting to $name (RSSI ${result.rssi})…", false)
             gatt = result.device.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
         }
@@ -171,14 +245,22 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
     private val gattCb = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                main.post { state("Connected, setting up…", true) }
+                main.post {
+                    connected = true
+                    state("Connected, setting up…", true)
+                }
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 g.requestMtu(Mg.MTU)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 g.close()
                 main.post {
-                    if (gatt === g) {
-                        reset()
+                    if (gatt !== g) return@post
+                    reset()
+                    val addr = deviceAddr
+                    if (wanted && addr != null) {
+                        log("link lost (status $status): waiting for the board")
+                        waitFor(remote(addr))
+                    } else {
                         state("Disconnected (status $status)", false)
                     }
                 }
@@ -224,12 +306,8 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
         }
     }
 
-    private var featuresSeen = false
-    private var captureList = ""
-
     private fun onControl(p: ByteArray) {
-        val cmd = p[0].toInt() and 0xff
-        when (cmd) {
+        when (p[0].toInt() and 0xff) {
             Mg.CMD_GESTURE -> if (p.size >= 2) {
                 when (p[1].toInt() and 0xff) {
                     Mg.GESTURE_DOWN -> { log("<- button down"); listener.onGesture(true) }
@@ -237,21 +315,19 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
                     else -> log("<- gesture ${p[1].toInt() and 0xff}")
                 }
             }
-            Mg.CMD_CHANGE_DATA_TYPE -> {
-                val fmt = AudioFormat.parse(p)
-                listener.onFormat(fmt)
-            }
+            Mg.CMD_CHANGE_DATA_TYPE -> listener.onFormat(AudioFormat.parse(p))
             Mg.CMD_STOP_MIC -> {
                 log("<- stop_mic")
                 listener.onStopMic()
             }
+            Mg.CMD_AUDIO_QUEUE -> listener.onAudioQueue(p)
             Mg.CMD_SUPPORTED_FEATURES -> {
                 if (p.size >= 3 && (p[1].toInt() and 0xff) == Mg.SUB_FEATURE &&
                     (p[2].toInt() and 0xff) == Mg.CMD_CHANGE_DATA_TYPE) {
                     captureList = describeCaptureList(p)
                 } else if (p.size >= 2 && (p[1].toInt() and 0xff) != Mg.SUB_FEATURE && !featuresSeen) {
                     featuresSeen = true
-                    // request_status answered: the session is ready. Push-to-talk on, our capture format.
+                    // request_status answered: the session is ready (its typed lists come right after).
                     main.postDelayed({ onSessionReady() }, 300)
                 }
             }
@@ -261,9 +337,10 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
     }
 
     private fun onSessionReady() {
-        if (ready) return
+        if (ready || gatt == null) return
         ready = true
-        send(Mg.CMD_SET_SETTINGS, Mg.SET_PUSH_TO_TALK, 1)
+        // Push-to-talk to this phone; while no phone is connected, presses go to the board's offline queue.
+        send(Mg.CMD_SET_SETTINGS, Mg.SET_PUSH_TO_TALK, 1, Mg.SET_AUDIO_QUEUE, 1)
         applyCaptureFormat()
         listener.onReady(deviceName, captureList)
         state("Ready: hold the board's talk button and speak", true)
@@ -293,10 +370,4 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
     private fun state(text: String, connected: Boolean) = main.post { listener.onState(text, connected) }
 
     private fun log(line: String) = main.post { listener.onLog(line) }
-
-    /** Forget per-connection state before a new connect. */
-    fun prepare() {
-        featuresSeen = false
-        captureList = ""
-    }
 }

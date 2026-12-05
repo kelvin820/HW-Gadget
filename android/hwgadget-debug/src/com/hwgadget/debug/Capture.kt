@@ -1,6 +1,5 @@
 package com.hwgadget.debug
 
-import com.musegadgets.lc3.Lc3Decoder
 import java.io.File
 import java.io.RandomAccessFile
 import kotlin.math.log10
@@ -8,16 +7,15 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * One push-to-talk utterance as it arrives: Data notifications (whole LC3 frames, back to back) decoded to 16-bit
- * PCM. Data before button_down is dropped (pre-roll rule, mgcommands.h); a turn ends at stop_mic.
+ * One utterance as it arrives (a live push-to-talk turn) or as one block (an offline clip): SBC or LC3 frames
+ * decoded to 16-bit PCM by the native codec. Live Data before button_down is dropped (the pre-roll rule,
+ * mgcommands.h); a live turn ends at stop_mic. close() frees the decoder.
  */
-class Capture(val fmt: AudioFormat) {
-    private val decoder: Lc3Decoder? =
-        if (fmt.type == Mg.TYPE_LC3 && fmt.rate == 16000 && fmt.channels == 1) Lc3Decoder(fmt.frameUs, fmt.rate) else null
-    private val frameSamples = if (fmt.frameUs > 0) fmt.rate * fmt.frameUs / 1_000_000 else 160
+class Capture(val fmt: AudioFormat) : AutoCloseable {
+    private val codec: Codec? = Codec.open(fmt)
     private var pcm = ShortArray(fmt.rate * 10)
     private var n = 0
-    private val frame = ShortArray(frameSamples)
+    private val frame = ShortArray(4096)
     val t0 = System.nanoTime()
     var frames = 0
         private set
@@ -30,45 +28,80 @@ class Capture(val fmt: AudioFormat) {
         private set
     @Volatile var peakDb = -90.0
         private set
+    /** Each decoded block as it comes (live monitoring), on the thread that fed it. */
+    var onPcm: ((ShortArray, Int) -> Unit)? = null
 
-    val decodable get() = decoder != null
+    val decodable get() = codec != null
     val seconds get() = n.toDouble() / fmt.rate
 
     @Synchronized
-    fun feed(payload: ByteArray) {
-        bytes += payload.size
-        val dec = decoder ?: return
-        val fb = fmt.frameBytes
-        if (fb <= 0 || payload.size % fb != 0) {
-            badNotifications++
-            return
-        }
-        var off = 0
-        while (off < payload.size) {
-            if (!dec.decode(payload, off, fb, frame, 0)) dec.conceal(frame, 0)
-            append(frame)
-            off += fb
-            frames++
+    fun feed(payload: ByteArray, off: Int = 0, len: Int = payload.size) {
+        bytes += len
+        val c = codec ?: return
+        if (c.type == Mg.TYPE_LC3) {
+            val fb = fmt.frameBytes
+            if (fb <= 0 || len % fb != 0) {
+                badNotifications++
+                return
+            }
+            var o = off
+            while (o < off + len) {
+                var got = c.decode(payload, o, fb, frame)
+                if (got < 0) got = c.decode(null, 0, 0, frame)   // conceal
+                if (got > 0) append(frame, got)
+                o += fb
+                frames++
+            }
+        } else {
+            val got = c.decode(payload, off, len, frame)
+            if (got < 0) badNotifications++ else if (got > 0) {
+                append(frame, got)
+                frames += got / c.frameSamples
+            }
         }
     }
 
-    private fun append(f: ShortArray) {
-        if (n + f.size > pcm.size) pcm = pcm.copyOf(max(pcm.size * 2, n + f.size))
-        System.arraycopy(f, 0, pcm, n, f.size)
-        n += f.size
+    /** A whole stored clip: SBC frames may cross the chunk boundaries the device sent, so it decodes in one go. */
+    fun feedAll(all: ByteArray) {
+        val c = codec ?: return
+        if (c.type == Mg.TYPE_LC3) {
+            feed(all, 0, all.size - all.size % maxOf(1, fmt.frameBytes))
+            return
+        }
+        // SBC frames are 20 bytes or more: room for every frame the clip can hold, decoded in one call.
+        val out = ShortArray((all.size / 20 + 1) * c.frameSamples)
+        val got = c.decode(all, 0, all.size, out)
+        bytes += all.size
+        if (got < 0) badNotifications++ else if (got > 0) {
+            synchronized(this) { append(out, got) }
+            frames += got / c.frameSamples
+        }
+    }
+
+    private fun append(f: ShortArray, count: Int) {
+        if (n + count > pcm.size) pcm = pcm.copyOf(max(pcm.size * 2, n + count))
+        System.arraycopy(f, 0, pcm, n, count)
+        n += count
         var sum = 0.0
         var peak = 0
-        for (s in f) {
+        for (i in 0 until count) {
+            val s = f[i]
             sum += s.toDouble() * s
             val a = kotlin.math.abs(s.toInt())
             if (a > peak) peak = a
         }
-        levelDb = dbfs(sqrt(sum / f.size))
+        levelDb = dbfs(sqrt(sum / count))
         peakDb = max(peakDb, dbfs(peak.toDouble()))
+        onPcm?.invoke(f, count)
     }
 
     @Synchronized
     fun samples(): ShortArray = pcm.copyOf(n)
+
+    @Synchronized
+    override fun close() {
+        codec?.close()
+    }
 
     companion object {
         fun dbfs(v: Double) = if (v < 1) -90.0 else 20 * log10(v / 32768.0)
@@ -77,12 +110,13 @@ class Capture(val fmt: AudioFormat) {
 
 /** A finished utterance on disk: a 16-bit mono WAV in the app's files, with what the board sent. */
 class Recording(val file: File, val rate: Int, val samples: Int, val format: String, val wallSeconds: Double,
-                val frames: Int, val peakDb: Double, val micGain: Int) {
+                val frames: Int, val peakDb: Double, val micGain: Int, val offline: Boolean = false) {
     val seconds get() = samples.toDouble() / rate
 
-    fun label() = "%s  %.2f s  %s  gain %d  peak %.1f dBFS%s".format(
-        file.nameWithoutExtension.removePrefix("ptt_"), seconds, format, micGain, peakDb,
-        if (wallSeconds > seconds + 0.25) "  (late: %.2f s wall)".format(wallSeconds) else "")
+    fun label() = "%s%s  %.2f s  %s  gain %d  peak %.1f dBFS%s".format(
+        if (offline) "[offline] " else "", file.nameWithoutExtension.removePrefix("ptt_").removePrefix("clip_"),
+        seconds, format, micGain, peakDb,
+        if (!offline && wallSeconds > seconds + 0.25) "  (late: %.2f s wall)".format(wallSeconds) else "")
 
     fun pcm(): ShortArray = Wav.read(file)
 }

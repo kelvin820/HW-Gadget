@@ -22,6 +22,7 @@ object Mg {
     const val CMD_SUPPORTED_FEATURES = 16
     const val CMD_ERROR = 25
     const val CMD_GET_SETTINGS = 63
+    const val CMD_AUDIO_QUEUE = 76
     const val CMD_SET_SETTINGS = 65
     const val CMD_ASSISTANT_STATE = 0x83
     const val CMD_LIVE_CALL = 0x85
@@ -30,9 +31,16 @@ object Mg {
     const val TYPE_SBC = 1
     const val TYPE_PCM = 6
     const val TYPE_LC3 = 19
+    const val TYPE_AUDIO_QUEUE = 23
+
+    const val AQ_STATUS = 1
+    const val AQ_CLEAR = 3
+    const val AQ_CLIP_INFO = 4
+    const val AQ_READ_CLIP = 5
 
     const val SET_PUSH_TO_TALK = 2
     const val SET_AUDIO_CODEC = 7
+    const val SET_AUDIO_QUEUE = 8
     const val SET_SPEAKER_VOLUME = 10
     const val SET_CAPTURE_RATE = 13
     const val SET_CAPTURE_BITRATE = 14

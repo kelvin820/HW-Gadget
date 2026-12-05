@@ -27,19 +27,17 @@ import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * HW-Gadget Debug: connects to the board's BLE debug image (DBG-xxxxxx), records each push-to-talk turn as WAV,
- * shows its waveform, and plays it on the phone's speaker or headphones.
+ * shows its waveform, and plays it on the phone's speaker or headphones. The connection and the recordings live in
+ * Hub, kept by GadgetService with the screen locked; this screen only watches them.
  */
-class MainActivity : Activity(), GadgetBle.Listener {
+class MainActivity : Activity(), Hub.Ui {
 
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var ble: GadgetBle
+    private val ble get() = Hub.ble
+    private val recordings get() = Hub.recordings
     private lateinit var player: Player
 
     private lateinit var status: TextView
@@ -58,26 +56,19 @@ class MainActivity : Activity(), GadgetBle.Listener {
 
     private val bitrates = listOf(32, 48, 64, 96)
     private var outputs = listOf<Player.Output>()
-    private val recordings = mutableListOf<Recording>()
     private lateinit var listAdapter: ArrayAdapter<String>
     private var selected: Recording? = null
-    private val logLines = ArrayDeque<String>()
-
-    @Volatile private var capture: Capture? = null
-    private var capturing = false
     private var micGain = 50
 
-    private val recDir by lazy { File(filesDir, "recordings") }
     private val prefs by lazy { getSharedPreferences("hwgadget", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ble = GadgetBle(this, this)
+        Hub.init(this)
         player = Player(this)
-        micGain = prefs.getInt("mic_gain", 50)
-        ble.bitrateKbps = prefs.getInt("bitrate", 32)
+        micGain = Hub.micGain
         setContentView(buildUi())
-        loadRecordings()
+        refreshList()
         refreshOutputs()
         (getSystemService(AUDIO_SERVICE) as AudioManager).registerAudioDeviceCallback(object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(d: Array<out AudioDeviceInfo>) = refreshOutputs()
@@ -86,9 +77,22 @@ class MainActivity : Activity(), GadgetBle.Listener {
         askPermissions()
     }
 
+    override fun onStart() {
+        super.onStart()
+        Hub.ui = this
+        onState(Hub.stateText, Hub.stateConnected)
+        logView.text = Hub.logLines.joinToString("\n")
+        refreshList()
+        if (Hub.capturing) onCaptureStart()
+    }
+
+    override fun onStop() {
+        if (Hub.ui === this) Hub.ui = null
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        player.stop()
-        ble.disconnect()
+        player.stop()   // the link stays up in GadgetService; its notification's Disconnect ends it
         super.onDestroy()
     }
 
@@ -128,9 +132,19 @@ class MainActivity : Activity(), GadgetBle.Listener {
         status = label("Not connected", 14f)
         connectBtn = Button(this).apply {
             text = "Connect"
-            setOnClickListener { if (ble.isConnected) ble.disconnect() else ble.connect() }
+            setOnClickListener {
+                if (ble.isWanted) GadgetService.stop(this@MainActivity) else GadgetService.start(this@MainActivity)
+            }
         }
-        root.addView(row(connectBtn, status.apply { setPadding(dp(8), 0, 0, 0) }))
+        val rescanBtn = Button(this).apply {
+            text = "Rescan"
+            setOnClickListener {
+                GadgetService.start(this@MainActivity)
+                ble.rescan()
+            }
+        }
+        root.addView(row(connectBtn, rescanBtn))
+        root.addView(status)
 
         root.addView(header("Capture format (board → phone)"))
         bitrateSpin = Spinner(this).apply {
@@ -138,10 +152,7 @@ class MainActivity : Activity(), GadgetBle.Listener {
             setSelection(bitrates.indexOf(ble.bitrateKbps).coerceAtLeast(0))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                    if (bitrates[pos] == ble.bitrateKbps) return
-                    ble.bitrateKbps = bitrates[pos]
-                    prefs.edit().putInt("bitrate", ble.bitrateKbps).apply()
-                    ble.applyCaptureFormat()
+                    if (bitrates[pos] != ble.bitrateKbps) Hub.setBitrate(bitrates[pos])
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
@@ -161,8 +172,7 @@ class MainActivity : Activity(), GadgetBle.Listener {
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {
-                    prefs.edit().putInt("mic_gain", micGain).apply()
-                    if (ble.isConnected) ble.setMicGain(micGain)
+                    Hub.micGain = micGain
                 }
             })
         }
@@ -242,19 +252,6 @@ class MainActivity : Activity(), GadgetBle.Listener {
 
     // ---- recordings ----
 
-    private fun loadRecordings() {
-        recordings.clear()
-        recDir.listFiles { f -> f.name.endsWith(".wav") }?.sortedByDescending { it.name }?.forEach { f ->
-            val meta = prefs.getString("meta_" + f.name, null)?.split("|")
-            val rate = Wav.rate(f)
-            val samples = ((f.length() - 44) / 2).toInt()
-            recordings.add(Recording(f, rate, samples, meta?.getOrNull(0) ?: "?",
-                meta?.getOrNull(1)?.toDoubleOrNull() ?: 0.0, meta?.getOrNull(2)?.toIntOrNull() ?: 0,
-                meta?.getOrNull(3)?.toDoubleOrNull() ?: 0.0, meta?.getOrNull(4)?.toIntOrNull() ?: 0))
-        }
-        refreshList()
-    }
-
     private fun refreshList() {
         listAdapter.clear()
         listAdapter.addAll(recordings.map { it.label() })
@@ -273,9 +270,7 @@ class MainActivity : Activity(), GadgetBle.Listener {
                     0 -> { select(r); playSelected() }
                     1 -> exportWav(r)
                     2 -> {
-                        r.file.delete()
-                        prefs.edit().remove("meta_" + r.file.name).apply()
-                        recordings.remove(r)
+                        Hub.delete(r)
                         if (selected == r) {
                             selected = null
                             wave.setSamples(ShortArray(0))
@@ -332,102 +327,69 @@ class MainActivity : Activity(), GadgetBle.Listener {
         toast("Saved to Download/HW-Gadget/${r.file.name}")
     }
 
-    // ---- live capture ----
+    // ---- live capture (Hub.Ui) ----
 
     private val levelTick = object : Runnable {
         override fun run() {
-            val c = capture
+            val c = Hub.liveCapture
             if (c != null) {
                 level.progress = (c.levelDb + 90).toInt().coerceIn(0, 90)
                 liveLabel.text = "Recording… %.1f s  %s  level %.0f dBFS".format(c.seconds, c.fmt, c.levelDb)
             }
-            if (capturing) main.postDelayed(this, 50)
+            if (Hub.capturing) main.postDelayed(this, 50)
         }
     }
 
-    override fun onGesture(down: Boolean) {
-        if (down) {
-            capturing = true
-            capture = null   // its change_data_type comes next
-            stopPlayback()
-            liveLabel.text = "Recording…"
-            main.post(levelTick)
-        }
+    override fun onCaptureStart() {
+        stopPlayback()
+        liveLabel.text = "Recording…"
+        main.removeCallbacks(levelTick)
+        main.post(levelTick)
     }
 
-    override fun onFormat(fmt: AudioFormat) {
-        formatInfo.text = "Board sends: $fmt (${fmt.frameBytes} B frames)"
-        if (capturing) {
-            capture = Capture(fmt)
-            if (!capture!!.decodable) log("can't decode $fmt in this app yet: set LC3 16 kHz")
-        }
-    }
-
-    override fun onData(payload: ByteArray) {
-        capture?.feed(payload)   // binder thread; Data before button_down has no capture and is dropped
-    }
-
-    override fun onStopMic() {
-        val c = capture
-        capturing = false
-        capture = null
+    override fun onCaptureEnd(text: String) {
         level.progress = 0
-        ble.endTurn()
-        if (c == null) {
-            liveLabel.text = "Idle (no audio came)"
-            return
-        }
-        val wall = (System.nanoTime() - c.t0) / 1e9
-        val pcm = c.samples()
-        if (pcm.isEmpty()) {
-            liveLabel.text = "Idle (${c.bytes} B received, nothing decoded)"
-            return
-        }
-        val name = "ptt_" + SimpleDateFormat("MMdd_HHmmss", Locale.US).format(Date()) + ".wav"
-        val f = File(recDir, name)
-        Wav.write(f, pcm, c.fmt.rate)
-        val r = Recording(f, c.fmt.rate, pcm.size, c.fmt.toString(), wall, c.frames, c.peakDb, micGain)
-        prefs.edit().putString("meta_$name", listOf(r.format, wall, c.frames, c.peakDb, micGain).joinToString("|"))
-            .apply()
-        recordings.add(0, r)
+        liveLabel.text = text
+    }
+
+    override fun onFormatInfo(text: String) {
+        formatInfo.text = text
+    }
+
+    override fun onRecordings(newest: Recording?) {
         refreshList()
-        select(r)
-        liveLabel.text = "Saved %.2f s, %d frames%s".format(r.seconds, c.frames,
-            if (c.badNotifications > 0) ", ${c.badNotifications} bad notifications" else "")
-        log("utterance: %.2f s audio in %.2f s wall, %d frames, %d B".format(r.seconds, wall, c.frames, c.bytes))
+        if (newest != null && !newest.offline) select(newest)
     }
 
     override fun onState(text: String, connected: Boolean) {
         status.text = text
-        connectBtn.text = if (connected) "Disconnect" else "Connect"
+        connectBtn.text = if (ble.isWanted) "Disconnect" else "Connect"
     }
 
-    override fun onReady(name: String, captureFormats: String) {
-        if (captureFormats.isNotEmpty()) log("board captures: $captureFormats")
-        ble.setMicGain(micGain)
+    override fun onLog(line: String) {
+        logView.text = Hub.logLines.joinToString("\n")
     }
 
-    override fun onLog(line: String) = log(line)
-
-    private fun log(line: String) {
-        logLines.addLast(line)
-        while (logLines.size > 6) logLines.removeFirst()
-        logView.text = logLines.joinToString("\n")
-    }
+    private fun log(line: String) = Hub.log(line)
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     // ---- permissions ----
 
     private fun askPermissions() {
-        val need = arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        val need = arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.POST_NOTIFICATIONS)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1)
+        else if (!ble.isWanted) GadgetService.start(this)
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
-        if (results.any { it != PackageManager.PERMISSION_GRANTED }) {
+        val denied = perms.filterIndexed { i, _ -> results.getOrNull(i) != PackageManager.PERMISSION_GRANTED }
+        if (denied.any { it.startsWith("android.permission.BLUETOOTH") }) {
             status.text = "Bluetooth permission is needed to find the board"
+        } else if (!ble.isWanted && prefs.getBoolean("auto_start", true)) {
+            GadgetService.start(this)   // keep the board's link from the start, screen locked or not
         }
     }
 }
