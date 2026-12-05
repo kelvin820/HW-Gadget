@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "sdkconfig.h"
 
 /*
  * The board's mic and speaker codecs share one duplex I2S bus, so both run at
@@ -31,7 +32,41 @@
 #define MUSE_AUDIO_RATE 16000
 #define MUSE_AUDIO_CHUNK 320   /* 20 ms of mono frames */
 
+/*
+ * The bus may run faster than the API (the BLE debug image on the 1.75C: 24 kHz, so push-to-talk keeps the highs
+ * up to 12 kHz, whispered speech's). Reads and writes stay at MUSE_AUDIO_RATE either way: muse_audio resamples at
+ * the edges, and keeps the bus-rate mic signal for muse_audio_wide_get.
+ */
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE && CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+#define MUSE_AUDIO_BUS_RATE 24000
+#else
+#define MUSE_AUDIO_BUS_RATE MUSE_AUDIO_RATE
+#endif
+#define MUSE_AUDIO_WIDE (MUSE_AUDIO_BUS_RATE != MUSE_AUDIO_RATE)
+#define MUSE_AUDIO_BUS_CHUNK (MUSE_AUDIO_CHUNK * MUSE_AUDIO_BUS_RATE / MUSE_AUDIO_RATE)   /* 20 ms at the bus rate */
+
+/* How many MUSE_AUDIO_RATE samples muse_audio_read has handed out since boot: the position of the next. */
+uint64_t muse_audio_read_pos(void);
+/*
+ * The bus-rate mic signal (mixed, high-passed, before resampling) for the MUSE_AUDIO_RATE samples
+ * [pos, pos + n) muse_audio_read handed out: n * BUS / RATE samples into out. False (out zeroed) if they're
+ * older than the ~2 s it keeps or not read yet. The reading task only. Wide builds only.
+ */
+bool muse_audio_wide_get(uint64_t pos, size_t n, int16_t *out);
+
 esp_err_t muse_audio_init(int volume, int mic_gain_db);
+
+/*
+ * The mic pair's mix for captures (a codec with two mic slots): MUSE_MIC_BOTH averages them, 0 or 1 takes that slot
+ * alone (the other's signal is unused; its ADC keeps running), MUSE_MIC_BOARD is the board's mic_slot. Any task;
+ * the next read applies it, faded over 20 ms. RAM only: every boot starts at MUSE_MIC_BOARD.
+ */
+#define MUSE_MIC_BOARD (-2)
+#define MUSE_MIC_BOTH (-1)
+void muse_audio_set_mic_mode(int mode);
+int muse_audio_mic_mode(void);
+/* Each mic slot's level (dBFS, the last 250 ms, before the mix), for telling the slots apart. */
+void muse_audio_mic_levels(float *slot0_db, float *slot1_db);
 
 /* Off closes the codecs: ADC, DAC, speaker amp and I2S stop. On reopens them
  * with the saved volume and mic gain. Reads and writes need it on. */

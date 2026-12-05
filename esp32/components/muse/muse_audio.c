@@ -55,14 +55,209 @@ static int64_t s_short_logged_us;   /* each refused open logs, at most once in 1
 /* Opening, closing and the volume and gain setters, which other tasks call:
  * with a board-switched codec supply, none may reach a codec mid-switch. */
 static SemaphoreHandle_t s_lock;
-static int16_t s_in_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
-static int16_t s_in_mono[MUSE_AUDIO_CHUNK];
-static int16_t s_out_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
+static int16_t s_in_stereo[MUSE_AUDIO_BUS_CHUNK * CHANNELS];
+static int16_t s_in_mono[MUSE_AUDIO_BUS_CHUNK];
+static int16_t s_out_stereo[MUSE_AUDIO_BUS_CHUNK * CHANNELS];
 
 /* One-pole high-pass on the mixed mic signal. */
 static float s_hpf_a;
 static float s_mic_scale = 1.0f;
 static float s_hpf_x1, s_hpf_y1;
+
+/* MUSE_AUDIO_RATE samples muse_audio_read has handed out (muse_audio_read_pos). */
+static uint64_t s_read_pos;
+
+/*
+ * The mic pair's mix (muse_audio_set_mic_mode): asked from any task, applied by the reading task, which moves the
+ * two slots' weights to it linearly over one chunk (20 ms), so a switch makes no click. Starts at the board's
+ * mic_slot: both averaged, or that slot alone.
+ */
+static volatile int s_mic_mode_req = MUSE_MIC_BOARD;
+static float s_wl = -1.0f, s_wr;   /* the weights now; s_wl < 0: not set yet */
+static volatile float s_lvl[2] = { -120.0f, -120.0f };   /* each slot's dBFS, before the mix */
+
+static void mic_target(int mode, float *wl, float *wr)
+{
+    if (mode == MUSE_MIC_BOARD) mode = muse_board->mic_slot < 0 ? MUSE_MIC_BOTH : muse_board->mic_slot;
+    *wl = mode == MUSE_MIC_BOTH ? 0.5f : mode == 0 ? 1.0f : 0.0f;
+    *wr = mode == MUSE_MIC_BOTH ? 0.5f : mode == 1 ? 1.0f : 0.0f;
+}
+
+/* Mixes n stereo frames of s_in_stereo into mono floats in out, ramping the weights toward the asked mode. */
+static void mic_mix(float *out, size_t n)
+{
+    float tl, tr;
+    mic_target(s_mic_mode_req, &tl, &tr);
+    if (s_wl < 0) {
+        s_wl = tl;
+        s_wr = tr;
+    }
+    float dl = (tl - s_wl) / (float)n, dr = (tr - s_wr) / (float)n;
+    float el = 0, er = 0;
+    for (size_t i = 0; i < n; i++) {
+        s_wl += dl;
+        s_wr += dr;
+        float l = (float)s_in_stereo[2 * i], r = (float)s_in_stereo[2 * i + 1];
+        el += l * l;
+        er += r * r;
+        out[i] = s_wl * l + s_wr * r;
+    }
+    s_wl = tl;   /* exactly, after the ramp */
+    s_wr = tr;
+    /* Each slot's level over the last quarter second (muse_audio_mic_levels): which slot is which (cover one). */
+    static float sl, sr;
+    static uint32_t frames;
+    sl += el;
+    sr += er;
+    frames += (uint32_t)n;
+    if (frames >= MUSE_AUDIO_BUS_RATE / 4) {
+        s_lvl[0] = 10.0f * log10f(sl / frames / (32768.0f * 32768.0f) + 1e-12f);
+        s_lvl[1] = 10.0f * log10f(sr / frames / (32768.0f * 32768.0f) + 1e-12f);
+        sl = sr = 0;
+        frames = 0;
+    }
+}
+
+void muse_audio_mic_levels(float *slot0_db, float *slot1_db)
+{
+    *slot0_db = s_lvl[0];
+    *slot1_db = s_lvl[1];
+}
+
+void muse_audio_set_mic_mode(int mode)
+{
+    if (mode != MUSE_MIC_BOARD && mode != MUSE_MIC_BOTH && mode != 0 && mode != 1) return;
+    if (mode != s_mic_mode_req) {
+        s_mic_mode_req = mode;
+        ESP_LOGI(TAG, "mic mode: %s", mode == MUSE_MIC_BOARD ? "board default" : mode == MUSE_MIC_BOTH ? "both, averaged"
+                                     : mode == 0 ? "slot 0 alone" : "slot 1 alone");
+    }
+}
+
+int muse_audio_mic_mode(void)
+{
+    return s_mic_mode_req;
+}
+
+#if MUSE_AUDIO_WIDE
+/*
+ * A bus faster than the API, by 3/2 (24 kHz under 16 kHz). The mic: each bus sample, mixed and high-passed, goes
+ * into s_wide (a ring with absolute positions, ~2 s, in PSRAM), and the 16 kHz samples are made from it: zero-stuff
+ * to 48 kHz, low-pass, keep every third (output j sits at bus position 1.5 j). The speaker: the same filter the
+ * other way, 16 -> 48 -> 24 kHz. One windowed-sinc low-pass at 48 kHz serves both, cut at 7.2 kHz.
+ */
+_Static_assert(MUSE_AUDIO_BUS_RATE * 2 == MUSE_AUDIO_RATE * 3, "the wide bus is 3/2 the API rate");
+#define WIDE_RING 65536u        /* bus samples, a power of two: 2.7 s at 24 kHz */
+#define LPF_TAPS 48             /* at 48 kHz */
+static float s_lpf[LPF_TAPS];
+static int16_t *s_wide;         /* WIDE_RING bus samples */
+static uint64_t s_wide_n;       /* bus samples put since boot */
+static int16_t s_fifo[2 * MUSE_AUDIO_CHUNK + 8];   /* 16 kHz samples made, not handed out yet */
+static size_t s_fifo_n;
+static uint64_t s_down_j;       /* the next 16 kHz sample to make */
+/* The speaker's 16 kHz history (absolute positions) and the next 24 kHz sample to make. */
+#define UP_RING 64u
+static int16_t s_up_hist[UP_RING];
+static uint64_t s_up_n, s_up_m;
+
+static void wide_init(void)
+{
+    const double fc = 7200.0 / 48000.0, mid = (LPF_TAPS - 1) / 2.0;
+    double sum = 0;
+    for (int k = 0; k < LPF_TAPS; k++) {
+        double t = k - mid;
+        double sinc = t == 0 ? 2 * fc : sin(2 * M_PI * fc * t) / (M_PI * t);
+        double w = 0.42 - 0.5 * cos(2 * M_PI * k / (LPF_TAPS - 1)) + 0.08 * cos(4 * M_PI * k / (LPF_TAPS - 1));
+        s_lpf[k] = (float)(sinc * w);
+        sum += sinc * w;
+    }
+    for (int k = 0; k < LPF_TAPS; k++) {
+        s_lpf[k] = (float)(s_lpf[k] / sum);   /* unity at DC at 48 kHz; the stuffing's gain is applied per use */
+    }
+    s_wide = heap_caps_calloc(WIDE_RING, sizeof(int16_t), MUSE_BIG_CAPS);
+    ESP_LOGI(TAG, "wide capture: %d Hz bus, %d Hz API%s", MUSE_AUDIO_BUS_RATE, MUSE_AUDIO_RATE,
+             s_wide ? "" : " (no memory for its ring: no wide capture)");
+}
+
+static inline int16_t clip16(float v)
+{
+    return (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+}
+
+/* One bus-rate mic sample in; the 16 kHz samples it completes into the fifo. */
+static void wide_put(int16_t x)
+{
+    if (!s_wide) {
+        return;
+    }
+    s_wide[s_wide_n & (WIDE_RING - 1)] = x;
+    s_wide_n++;
+    /* Output j is 48 kHz position 3j; bus sample i is 48 kHz position 2i: taps 3j - 2i in [0, LPF_TAPS). It's
+     * complete once bus sample floor(3j / 2) is in. */
+    while ((s_down_j * 3) / 2 < s_wide_n && s_fifo_n < sizeof(s_fifo) / sizeof(s_fifo[0])) {
+        int64_t p48 = (int64_t)(s_down_j * 3);
+        int64_t i_hi = p48 / 2, i_lo = (p48 - (LPF_TAPS - 1) + 1) / 2;
+        if (i_lo < 0) i_lo = 0;
+        float acc = 0;
+        for (int64_t i = i_lo; i <= i_hi; i++) {
+            int64_t k = p48 - 2 * i;
+            if (k >= 0 && k < LPF_TAPS) acc += s_lpf[k] * s_wide[i & (WIDE_RING - 1)];
+        }
+        s_fifo[s_fifo_n++] = clip16(2.0f * acc);   /* zero-stuffing by 2 halves the level */
+        s_down_j++;
+    }
+}
+
+/* 16 kHz speaker samples to the bus rate: n in, the bus samples out (at most n * 3 / 2 + 2). */
+static size_t wide_up(const int16_t *in, size_t n, int16_t *out)
+{
+    for (size_t i = 0; i < n; i++) {
+        s_up_hist[s_up_n & (UP_RING - 1)] = in[i];
+        s_up_n++;
+    }
+    size_t got = 0;
+    /* Output m is 48 kHz position 2m; input i is 48 kHz position 3i: taps 2m - 3i. Complete once input
+     * floor(2m / 3) is in. */
+    while ((s_up_m * 2) / 3 < s_up_n) {
+        int64_t p48 = (int64_t)(s_up_m * 2);
+        int64_t i_hi = p48 / 3, i_lo = (p48 - (LPF_TAPS - 1) + 2) / 3;
+        if (i_lo < 0) i_lo = 0;
+        if ((uint64_t)i_lo + UP_RING <= s_up_n) i_lo = (int64_t)(s_up_n - UP_RING + 1);
+        float acc = 0;
+        for (int64_t i = i_lo; i <= i_hi; i++) {
+            int64_t k = p48 - 3 * i;
+            if (k >= 0 && k < LPF_TAPS) acc += s_lpf[k] * s_up_hist[i & (UP_RING - 1)];
+        }
+        out[got++] = clip16(3.0f * acc);   /* zero-stuffing by 3 */
+        s_up_m++;
+    }
+    return got;
+}
+#endif
+
+uint64_t muse_audio_read_pos(void)
+{
+    return s_read_pos;
+}
+
+bool muse_audio_wide_get(uint64_t pos, size_t n, int16_t *out)
+{
+#if MUSE_AUDIO_WIDE
+    uint64_t b0 = pos * 3 / 2, nb = (uint64_t)n * 3 / 2;
+    if (s_wide && b0 + nb <= s_wide_n && b0 + WIDE_RING >= s_wide_n) {
+        for (uint64_t i = 0; i < nb; i++) {
+            out[i] = s_wide[(b0 + i) & (WIDE_RING - 1)];
+        }
+        return true;
+    }
+    memset(out, 0, (size_t)nb * sizeof(int16_t));
+#else
+    (void)pos;
+    (void)n;
+    (void)out;
+#endif
+    return false;
+}
 
 /* Which function holds the lock (its name, NULL: free), for a stuck-task
  * report (muse_audio_lock_holder). Each lock() caller names itself after. */
@@ -196,7 +391,7 @@ static bool dma_fits(void)
 static esp_err_t open_codecs(void)
 {
     esp_codec_dev_sample_info_t fs = {
-        .sample_rate = MUSE_AUDIO_RATE,
+        .sample_rate = MUSE_AUDIO_BUS_RATE,
         .channel = CHANNELS,
         .bits_per_sample = 16,
     };
@@ -312,10 +507,13 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
     speech_chain_init();
 
     float rc = 1.0f / (2.0f * (float)M_PI * HPF_HZ);
-    float dt = 1.0f / MUSE_AUDIO_RATE;
+    float dt = 1.0f / MUSE_AUDIO_BUS_RATE;
     s_hpf_a = rc / (rc + dt);
+#if MUSE_AUDIO_WIDE
+    wide_init();
+#endif
 
-    ESP_LOGI(TAG, "audio ready: %d Hz, %d ch, vol %d, mic gain %d dB", MUSE_AUDIO_RATE, CHANNELS, volume, mic_gain_db);
+    ESP_LOGI(TAG, "audio ready: %d Hz, %d ch, vol %d, mic gain %d dB", MUSE_AUDIO_BUS_RATE, CHANNELS, volume, mic_gain_db);
     return ESP_OK;
 }
 
@@ -605,6 +803,37 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
         return closed_wait(frames);
     }
     apply_pending_mic_gain();
+#if MUSE_AUDIO_WIDE
+    if (!muse_board->mic_init && s_mic) {
+        /* The bus is faster: whole bus chunks in (mixed, high-passed, kept in the wide ring), 16 kHz out. */
+        while (frames) {
+            while (s_fifo_n < (frames < MUSE_AUDIO_CHUNK ? frames : MUSE_AUDIO_CHUNK)) {
+                if (read_input(MUSE_AUDIO_BUS_CHUNK) != ESP_OK) return ESP_FAIL;
+                static float mix[MUSE_AUDIO_BUS_CHUNK];
+                mic_mix(mix, MUSE_AUDIO_BUS_CHUNK);
+                for (size_t i = 0; i < MUSE_AUDIO_BUS_CHUNK; i++) {
+                    float x = mix[i];
+                    float y = s_hpf_a * (s_hpf_y1 + x - s_hpf_x1);
+                    s_hpf_x1 = x;
+                    s_hpf_y1 = y;
+                    wide_put(clip16(y));
+                }
+                if (!s_wide) {
+                    return ESP_FAIL;   /* (wide_init logged it) */
+                }
+            }
+            size_t n = frames < MUSE_AUDIO_CHUNK ? frames : MUSE_AUDIO_CHUNK;
+            memcpy(mono, s_fifo, n * sizeof(int16_t));
+            memmove(s_fifo, s_fifo + n, (s_fifo_n - n) * sizeof(int16_t));
+            s_fifo_n -= n;
+            muse_mirror_audio_capture(mono, n);
+            s_read_pos += n;
+            mono += n;
+            frames -= n;
+        }
+        return ESP_OK;
+    }
+#endif
     while (frames) {
         size_t n = frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames;
         /* A mic without a codec: its gain applies in float, ahead of the
@@ -615,16 +844,17 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
         } else if (read_input(n) != ESP_OK) {
             return ESP_FAIL;
         }
+        static float mix[MUSE_AUDIO_CHUNK];
+        if (!direct) mic_mix(mix, n);
         for (size_t i = 0; i < n; i++) {
-            float x = direct ? (float)mono[i] * s_mic_scale
-                     : muse_board->mic_slot < 0 ? 0.5f * ((float)s_in_stereo[2 * i] + (float)s_in_stereo[2 * i + 1])
-                                                : (float)s_in_stereo[2 * i + muse_board->mic_slot];
+            float x = direct ? (float)mono[i] * s_mic_scale : mix[i];
             float y = s_hpf_a * (s_hpf_y1 + x - s_hpf_x1);
             s_hpf_x1 = x;
             s_hpf_y1 = y;
             mono[i] = (int16_t)(y > 32767 ? 32767 : (y < -32768 ? -32768 : y));
         }
         muse_mirror_audio_capture(mono, n);
+        s_read_pos += n;
         mono += n;
         frames -= n;
     }
@@ -675,6 +905,32 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
     }
     /* Speaker off still plays silence at the same pace, so captions timed to
      * the audio scroll as if it were heard. */
+#if MUSE_AUDIO_WIDE
+    /* The bus is faster: each 16 kHz piece goes up to the bus rate, then out as below. */
+    while (frames) {
+        size_t n16 = frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames;
+        int16_t up[MUSE_AUDIO_BUS_CHUNK + 4];
+        size_t nb = wide_up(mono, n16, up);
+        const int16_t *b = up;
+        while (nb) {
+            bool mute = mirror_only || !muse_settings_speaker_on() || muse_motion_quiet();
+            size_t n = muse_audio_tx_note_begin(nb > MUSE_AUDIO_BUS_CHUNK ? MUSE_AUDIO_BUS_CHUNK : nb);
+            for (size_t i = 0; i < n; i++) {
+                s_out_stereo[2 * i] = mute ? 0 : b[i];
+                s_out_stereo[2 * i + 1] = mute ? 0 : b[i];
+            }
+            if (esp_codec_dev_write(s_spk, s_out_stereo, n * CHANNELS * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
+                return ESP_FAIL;
+            }
+            muse_audio_tx_note_write(b, n, mute);   /* a clear hands back bus-rate samples: debug builds only */
+            b += n;
+            nb -= n;
+        }
+        mono += n16;
+        frames -= n16;
+    }
+    return ESP_OK;
+#endif
     while (frames) {
         bool mute = mirror_only || !muse_settings_speaker_on() || muse_motion_quiet();
         /* Pieces that stay in one DMA buffer, so a barge-in's clear knows where each went (muse_audio_tx.h). */

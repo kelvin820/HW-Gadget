@@ -298,6 +298,9 @@ typedef struct {
     bool (*client_refreshes)(void);
     void (*session_state)(uint8_t state, uint16_t epoch);
     void (*session_message)(void);
+    /* The mic runs at 24 kHz and the voice loop hands those samples over (mg_voice_audio_wide): 24 kHz LC3
+     * capture is listed and taken (cfg.capture_24k). */
+    bool capture_24k;
 } mg_ble_platform_t;
 
 struct ble_gatt_svc_def;

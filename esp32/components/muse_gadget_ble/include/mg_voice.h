@@ -87,6 +87,9 @@ bool mg_voice_turn_dropped(void);
 bool mg_voice_begin(mg_route_t route, bool from_client);
 /* False once the utterance should end (client gone, stop_mic, or the queue's full). */
 bool mg_voice_audio(const int16_t *pcm, size_t frames);
+/* The same, with the bus-rate (24 kHz) samples of the same span beside it, frames * 3 / 2 of them (NULL: not
+ * kept): a 24 kHz turn (cfg.capture_24k) encodes those; everything else uses pcm. */
+bool mg_voice_audio_wide(const int16_t *pcm, size_t frames, const int16_t *wide);
 
 /* The talk-threshold buzz through the haptics core (its rules,
  * and it takes the motor from a client's pattern). False without the core:

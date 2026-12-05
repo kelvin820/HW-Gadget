@@ -67,13 +67,13 @@ esp_err_t muse_audio_attach_tx(i2s_chan_handle_t tx)
         ESP_LOGW(TAG, "speaker clear off: no memory");
         return ESP_ERR_NO_MEM;
     }
-    muse_audio_tx_init(&s_tx, desc, frames, MUSE_AUDIO_RATE, ring, ring_len);
+    muse_audio_tx_init(&s_tx, desc, frames, MUSE_AUDIO_BUS_RATE, ring, ring_len);
     const i2s_event_callbacks_t cbs = { .on_sent = on_sent };
     esp_err_t err = i2s_channel_register_event_callback(tx, &cbs, NULL);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "speaker clear off: %s", esp_err_to_name(err));
         free(ring);
-        muse_audio_tx_init(&s_tx, desc, frames, MUSE_AUDIO_RATE, NULL, 0);
+        muse_audio_tx_init(&s_tx, desc, frames, MUSE_AUDIO_BUS_RATE, NULL, 0);
         return err;
     }
     s_tx_on = true;

@@ -26,3 +26,6 @@ CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
 # clip queue once the app turned it on; never Wi-Fi, which the debug image
 # doesn't start. The phone fetches the clips when it reconnects.
 CONFIG_MUSE_GADGET_BLE_ROUTE_BLE_ONLY=y
+# 24 kHz LC3 push-to-talk: the debug image's mic bus runs at 24 kHz, so list it
+# (without this the box offers only 16 kHz and the app's 24 kHz choice falls back).
+CONFIG_MUSE_GADGET_BLE_LC3_24K=y

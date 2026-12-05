@@ -371,9 +371,41 @@ static bool holds_no_wifi(void) {
 #endif
 
 #if CONFIG_MUSE_ENABLED
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE
+// The debug image's box-side audio controls, for the HW-Gadget app over the
+// Nordic UART: "box.<module> <value>" (no '=': a plain word, open to the
+// unproven debug link, like the rest of this image), "box?" for the state.
+// RAM only; the app sends its choices again on each connection.
+//   box.mic both | 0 | 1 | board   the mic pair: averaged, one slot alone
+static bool box_audio_line(const char *line) {
+    static const char *const names[] = { "board", "both", "0", "1" };
+    if (!strcmp(line, "box?")) {
+        // The reply goes back over the Nordic UART ("mg" tags are mirrored): the app's level meter reads it.
+        int m = muse_audio_mic_mode();
+        float l0, l1;
+        muse_audio_mic_levels(&l0, &l1);
+        ESP_LOGI("mg.box", "box mic=%s l0=%.1f l1=%.1f", names[m - MUSE_MIC_BOARD], l0, l1);
+        return true;
+    }
+    if (!strncmp(line, "box.mic ", 8)) {
+        for (int i = 0; i < 4; i++) {
+            if (!strcmp(line + 8, names[i])) {
+                muse_audio_set_mic_mode(MUSE_MIC_BOARD + i);
+                return true;
+            }
+        }
+    }
+    ESP_LOGW("box", "%.32s: box.mic both|0|1|board, box?", line);
+    return true;
+}
+#endif
+
 // Bench lines over the Nordic UART: only tuning that can't change setup or
 // what the phone sees (the BLE console is unauthenticated).
 static bool ble_console(char *line) {
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE
+    if (!strncmp(line, "box", 3) && (line[3] == '.' || line[3] == '?')) return box_audio_line(line);
+#endif
     if (!strcmp(line, "guard?")) {   // read-only: the boot guard's counts
         muse_bootguard_log_state();
         return true;
@@ -674,6 +706,7 @@ void mg_glue_start(void) {
         .speaker_write = speaker_write,
         .speaker_depth_us = speaker_depth_us,
         .speaker_clear = muse_audio_speaker_clear,   // the barge-in's touch-down (muse_audio_tx.h)
+        .capture_24k = MUSE_AUDIO_WIDE,   // the debug image's 24 kHz bus: 24 kHz LC3 push-to-talk
         .assistant_state = muse_voice_assistant_state,   // the face follows the turn
         .speaker_volume = speaker_volume,
         .set_speaker_volume = set_speaker_volume,

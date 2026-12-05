@@ -63,7 +63,11 @@
 #endif
 #endif
 
-/* Longest utterance, from the press or start_mic. */
+/* Longest utterance, from the press or start_mic. The BLE debug image (its own app, long dictation and
+ * whispered tests): 2 minutes. */
+#if !defined(MG_MAX_UTTERANCE_S) && defined(CONFIG_MUSE_BLE_DEBUG_IMAGE)
+#define MG_MAX_UTTERANCE_S 120
+#endif
 #ifndef MG_MAX_UTTERANCE_S
 #define MG_MAX_UTTERANCE_S 30
 #endif

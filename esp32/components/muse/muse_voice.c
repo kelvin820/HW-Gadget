@@ -252,6 +252,13 @@ const char *muse_voice_where(uint32_t *ms)
  * device ends (the cap, the client stopping it, a mic error) stops at once. */
 #define BLE_POSTROLL_FRAMES (MUSE_AUDIO_RATE * 20 / 100)
 #define MAX_FRAMES (MUSE_AUDIO_RATE * MAX_SECS)
+/* A press streamed to a musegadgets client keeps no buffer of its own (MAX_FRAMES is the Wi-Fi turn's), so its cap
+ * is only a count: the BLE debug image's app takes 2 minutes (mg_config.h MG_MAX_UTTERANCE_S matches). */
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE
+#define BLE_MAX_FRAMES (MUSE_AUDIO_RATE * 120)
+#else
+#define BLE_MAX_FRAMES MAX_FRAMES
+#endif
 /* The hold contract: a press counts only once held this
  * long (button_down goes then, with the pre-roll from the key- or touch-down
  * behind it); a shorter one is a tap and sends nothing. */
@@ -2370,6 +2377,21 @@ static bool postroll_cut_by_press(void)
     return false;
 }
 
+#if MUSE_AUDIO_WIDE
+/* The turn's next 16 kHz position (muse_audio_read_pos), and its 24 kHz samples beside each chunk. */
+static uint64_t s_turn_pos;
+static int16_t s_turn_wide[MUSE_AUDIO_BUS_CHUNK];
+
+static bool turn_audio(const int16_t *pcm)
+{
+    bool kept = muse_audio_wide_get(s_turn_pos, MUSE_AUDIO_CHUNK, s_turn_wide);
+    s_turn_pos += MUSE_AUDIO_CHUNK;
+    return mg_voice_audio_wide(pcm, MUSE_AUDIO_CHUNK, kept ? s_turn_wide : NULL);
+}
+#else
+#define turn_audio(pcm) mg_voice_audio((pcm), MUSE_AUDIO_CHUNK)
+#endif
+
 static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake)
 {
     (void)wake;   /* a waking press passed the hold threshold too */
@@ -2398,15 +2420,19 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
     /* Capturing for the client (push-to-talk or its start_mic): the ring,
      * always (a released app's own pre-live start_mic too). */
     muse_mic_ring_set(true);
+#if MUSE_AUDIO_WIDE
+    /* The pre-roll is the last reads, in order: the turn starts that far back. */
+    s_turn_pos = muse_audio_read_pos() - (!from_client && !barge_in ? s_pre_fill * MUSE_AUDIO_CHUNK : 0);
+#endif
     if (!from_client && !barge_in) {
         for (size_t i = 0; i < s_pre_fill; i++) {
             pre_get(i, s_chunk);
-            mg_voice_audio(s_chunk, MUSE_AUDIO_CHUNK);
+            turn_audio(s_chunk);
             n += MUSE_AUDIO_CHUNK;
         }
     }
     size_t held = 0;
-    size_t stop_at = from_client ? SIZE_MAX : MAX_FRAMES;
+    size_t stop_at = from_client ? SIZE_MAX : BLE_MAX_FRAMES;
     bool released = false;
     int misses = 0;   /* reads in a row with the mic not open yet */
     while (held + MUSE_AUDIO_CHUNK <= stop_at) {
@@ -2425,16 +2451,16 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
         s_chunk_us = esp_timer_get_time();   /* muse_voice_capture_stalled */
         muse_state_set_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));
         held += MUSE_AUDIO_CHUNK;
-        if (!mg_voice_audio(s_chunk, MUSE_AUDIO_CHUNK)) {
+        if (!turn_audio(s_chunk)) {
             break;   /* the client went, stopped it, or the queue's full */
         }
         if (!from_client) {
-            muse_state_set_progress((float)held / MAX_FRAMES);
+            muse_state_set_progress((float)held / BLE_MAX_FRAMES);
             if (!released && got_event(MUSE_PTT_UP)) {
                 released = true;
                 gesture_up();   /* unless the input task sent it at the release */
                 /* The post-roll: ~200 ms more, never past the cap. */
-                stop_at = held + BLE_POSTROLL_FRAMES < MAX_FRAMES ? held + BLE_POSTROLL_FRAMES : MAX_FRAMES;
+                stop_at = held + BLE_POSTROLL_FRAMES < BLE_MAX_FRAMES ? held + BLE_POSTROLL_FRAMES : BLE_MAX_FRAMES;
             } else if (released && postroll_cut_by_press()) {
                 /* A new press in the post-roll: this turn ends now, with
                  * its last frame and stop_mic, and the press goes straight on to

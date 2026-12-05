@@ -56,7 +56,10 @@ static bool s_from_client;
 static int64_t s_start_us;
 static uint32_t s_start_ms;
 static uint64_t s_start_unix_ms;   /* a clip's wall-clock start (0: the clock isn't set) */
-static uint8_t s_out[OUT_CAP];  /* one slice, encoded (BLE): into the capture's outbox at once */
+static uint8_t s_out[OUT_CAP];
+/* This turn encodes the bus-rate signal (24 kHz LC3, cfg.capture_24k): mg_voice_audio_wide's, not the 16 kHz. */
+static bool s_wide_turn;
+static bool s_wide_missed;  /* one slice, encoded (BLE): into the capture's outbox at once */
 static uint8_t *s_clip;        /* the clip being recorded (QUEUE) */
 static size_t s_clip_len, s_clip_cap;
 static uint32_t s_encoded;     /* bytes of this capture handed to the outbox */
@@ -463,7 +466,9 @@ static bool begin(mg_route_t route, bool from_client)
     } else {
         mg_proto_turn_format(p, &fmt);
     }
-    if (fmt.rate_hz != MG_MIC_RATE_HZ) {
+    /* 24 kHz where the board's bus runs at it (mg_voice_audio_wide brings those samples). */
+    bool wide = fmt.rate_hz == MG_CODEC_RATE_HIGH && p->cfg.capture_24k;
+    if (fmt.rate_hz != MG_MIC_RATE_HZ && !wide) {
         /* Not what this mic delivers (capture_24k without the bus at 24 kHz
          * can't happen; this keeps the label truthful regardless). */
         uint16_t kbps = (uint16_t)(fmt.frame_bytes * 8000u / (fmt.frame_us ? fmt.frame_us : 10000));
@@ -477,6 +482,8 @@ static bool begin(mg_route_t route, bool from_client)
     if (!ready || !mg_encoder_open_fmt(s_enc, &fmt)) {
         return false;
     }
+    s_wide_turn = route != MG_ROUTE_QUEUE && s_enc->fmt.rate_hz == MG_CODEC_RATE_HIGH;
+    s_wide_missed = false;
 
     if (route == MG_ROUTE_QUEUE) {
         if (!clip_alloc(&s_enc->fmt, 0)) {
@@ -534,6 +541,17 @@ static bool queue_out(size_t n)
 
 bool mg_voice_audio(const int16_t *pcm, size_t frames)
 {
+    return mg_voice_audio_wide(pcm, frames, NULL);
+}
+
+bool mg_voice_audio_wide(const int16_t *pcm, size_t frames, const int16_t *wide)
+{
+    /* A 24 kHz turn encodes wide (frames * 3 / 2 samples); without it (not kept any more), silence. */
+    static const int16_t silence[SLICE * 3 / 2];
+    if (s_wide_turn && !wide && !s_wide_missed) {
+        s_wide_missed = true;
+        ESP_LOGW(TAG, "24 kHz turn without its 24 kHz samples: silence for them");
+    }
     if (s_route == MG_ROUTE_NONE) {
         return false;
     }
@@ -575,7 +593,8 @@ bool mg_voice_audio(const int16_t *pcm, size_t frames)
             }
         } else {
             mg_capture_meter_add(&s_meter, pcm, n);   /* what the mic heard: the summary's level */
-            size_t out = mg_encoder_feed(s_enc, pcm, n, s_out, sizeof(s_out));
+            size_t out = s_wide_turn ? mg_encoder_feed(s_enc, wide ? wide : silence, n * 3 / 2, s_out, sizeof(s_out))
+                                     : mg_encoder_feed(s_enc, pcm, n, s_out, sizeof(s_out));
             mg_lock();
             bool live = mg_proto_live(mg_proto_get());
             /* A new token proof's challenge turned push-to-talk off: a
@@ -620,6 +639,7 @@ bool mg_voice_audio(const int16_t *pcm, size_t frames)
             }
         }
         pcm += n;
+        if (wide) wide += n * 3 / 2;
         frames -= n;
     }
     if (s_route == MG_ROUTE_BLE && s_from_client) {

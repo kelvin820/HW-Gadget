@@ -2924,6 +2924,9 @@ static int nus_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
     if (s_ready) {
         bool open_read = !strcmp(line, "status") || !strcmp(line, "version") || !strcmp(line, "guard?") ||
                          !strcmp(line, "ota?");
+#if CONFIG_MUSE_BLE_DEBUG_IMAGE
+        open_read = open_read || !strcmp(line, "box?");   /* the debug app's mic meter (main/mg_glue.c) */
+#endif
         if (open_read) {
             s_nus_reply_task = xTaskGetCurrentTaskHandle();   /* the reply goes back to this connection */
         }
@@ -5847,6 +5850,7 @@ void mg_ble_init(const mg_ble_platform_t *platform)
                                   * override on */
 #endif
         .live_call = s_platform.live_call != NULL,
+        .capture_24k = s_platform.capture_24k,
         .recovery_mode = s_platform.recovery_mode,
         .recovery_reason = s_platform.recovery_reason,
         .recovery_flags = s_platform.recovery_flags,
