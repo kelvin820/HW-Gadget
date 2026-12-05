@@ -23,6 +23,7 @@ object Hub : GadgetBle.Listener {
         fun onCaptureStart()
         fun onCaptureEnd(text: String)
         fun onRecordings(newest: Recording?)
+        fun onLatency(text: String)
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -46,8 +47,12 @@ object Hub : GadgetBle.Listener {
             if (ble.isReady) ble.setMicGain(v)
         }
 
-    /** Live monitoring hook: each decoded block of a live turn (binder thread). */
-    @Volatile var monitor: ((ShortArray, Int, Int) -> Unit)? = null
+    /** Live monitoring: the turn's audio to headphones as it comes. */
+    lateinit var monitor: Monitor
+        private set
+    /** Loopback delay measurement (Latency.kt); monitoring pauses while it runs. */
+    lateinit var latency: Latency
+        private set
 
     fun init(ctx: Context) {
         if (started) return
@@ -56,6 +61,11 @@ object Hub : GadgetBle.Listener {
         prefs = app.getSharedPreferences("hwgadget", Context.MODE_PRIVATE)
         recDir = File(app.filesDir, "recordings")
         ble = GadgetBle(app, this)
+        monitor = Monitor(app)
+        latency = Latency(app) { text ->
+            text.lines().forEach { log(it) }
+            ui?.onLatency(text)
+        }
         micGain = prefs.getInt("mic_gain", 50)
         ble.bitrateKbps = prefs.getInt("bitrate", 32)
         loadRecordings()
@@ -129,7 +139,12 @@ object Hub : GadgetBle.Listener {
         if (capturing) {
             val c = Capture(fmt)
             if (!c.decodable) log("can't decode $fmt")
-            c.onPcm = { pcm, n -> monitor?.invoke(pcm, n, fmt.rate) }
+            if (latency.active) {
+                c.onPcm = { pcm, n -> latency.feed(pcm, n) }
+            } else {
+                c.onPcm = { pcm, n -> monitor.write(pcm, n) }
+                monitor.start(fmt.rate)?.let { log(it) }
+            }
             capture = c
         }
     }
@@ -144,6 +159,8 @@ object Hub : GadgetBle.Listener {
         capturing = false
         capture = null
         ble.endTurn()
+        monitor.endTurn()?.let { log(it) }
+        latency.turnEnded()
         if (c == null) {
             ui?.onCaptureEnd("Idle (no audio came)")
         } else {

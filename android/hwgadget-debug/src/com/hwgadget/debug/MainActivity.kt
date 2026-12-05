@@ -186,6 +186,61 @@ class MainActivity : Activity(), Hub.Ui {
         root.addView(level, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(16)))
         root.addView(liveLabel)
 
+        root.addView(header("Monitor (hear yourself while you talk)"))
+        val mon = Hub.monitor
+        val monSwitch = android.widget.Switch(this).apply {
+            text = "Play the box's mic to headphones live"
+            isChecked = mon.enabled
+            setTextColor(Color.WHITE)
+            // The theme's "on" colours vanish on this dark page: blue when on, grey when off.
+            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+            thumbTintList = android.content.res.ColorStateList(states,
+                intArrayOf(Color.rgb(90, 160, 255), Color.rgb(170, 170, 170)))
+            trackTintList = android.content.res.ColorStateList(states,
+                intArrayOf(Color.rgb(40, 90, 170), Color.rgb(70, 70, 70)))
+            setOnCheckedChangeListener { _, on -> mon.enabled = on }
+        }
+        root.addView(monSwitch)
+        monVolLabel = label("")
+        val monVol = SeekBar(this).apply {
+            max = 200
+            progress = mon.volume
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    mon.volume = p
+                    showMonVol()
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        showMonVol()
+        root.addView(monVolLabel)
+        root.addView(monVol)
+        monOutSpin = Spinner(this).apply {
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    val l = outputs.getOrNull(pos)?.label
+                    if (l != mon.outputLabel) mon.outputLabel = l
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        root.addView(monOutSpin)
+        val measure = Button(this).apply {
+            text = "Measure delay"
+            setOnClickListener {
+                if (!ble.isReady) toast("Connect the box first") else {
+                    latencyText.text = "Hold the box's talk button about 7 s, its mic right next to the output above. Stay quiet."
+                    Hub.latency.arm(Hub.monitor.outputLabel)
+                }
+            }
+        }
+        latencyText = label("Loopback test: plays chirps on the output above, the box hears them; " +
+            "run once on Phone speaker and once on the earbuds.", 12f).apply { setTextColor(Color.GRAY) }
+        root.addView(measure)
+        root.addView(latencyText)
+
         root.addView(header("Playback"))
         outputSpin = Spinner(this)
         root.addView(outputSpin)
@@ -208,7 +263,8 @@ class MainActivity : Activity(), Hub.Ui {
                 true
             }
         }
-        root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        list.isNestedScrollingEnabled = true   // the page scrolls; the list scrolls inside it
+        root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(360)))
 
         logView = label("", 11f).apply {
             typeface = Typeface.MONOSPACE
@@ -216,7 +272,10 @@ class MainActivity : Activity(), Hub.Ui {
         }
         root.addView(logView)
         root.setBackgroundColor(Color.rgb(18, 18, 18))
-        return root
+        return android.widget.ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(18, 18, 18))
+            addView(root)
+        }
     }
 
     /** A spinner adapter whose text shows on the dark theme, closed and open. */
@@ -238,6 +297,14 @@ class MainActivity : Activity(), Hub.Ui {
                 }
         }.apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
 
+    private lateinit var monVolLabel: TextView
+    private lateinit var latencyText: TextView
+    private lateinit var monOutSpin: Spinner
+
+    private fun showMonVol() {
+        monVolLabel.text = "Monitor volume: ${Hub.monitor.volume} %  (over 100 % boosts)"
+    }
+
     private fun showGain() {
         gainLabel.text = "Mic gain: $micGain  (50 = board's tuned gain)"
     }
@@ -248,6 +315,8 @@ class MainActivity : Activity(), Hub.Ui {
         outputs = player.outputs()
         outputSpin.adapter = spinnerAdapter(outputs.map { it.label })
         outputSpin.setSelection(outputs.indexOfFirst { it.label == prev }.coerceAtLeast(0))
+        monOutSpin.adapter = spinnerAdapter(outputs.map { it.label })
+        monOutSpin.setSelection(outputs.indexOfFirst { it.label == Hub.monitor.outputLabel }.coerceAtLeast(0))
     }
 
     // ---- recordings ----
@@ -364,6 +433,11 @@ class MainActivity : Activity(), Hub.Ui {
     override fun onState(text: String, connected: Boolean) {
         status.text = text
         connectBtn.text = if (ble.isWanted) "Disconnect" else "Connect"
+    }
+
+    override fun onLatency(text: String) {
+        latencyText.text = text
+        latencyText.setTextColor(Color.WHITE)
     }
 
     override fun onLog(line: String) {
