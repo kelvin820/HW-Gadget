@@ -88,7 +88,8 @@ fun DeviceScreen() {
         }
 
         Section("耳机实时监听") {
-            SwitchRow("说话时把盒子的声音播到耳机", monOn) {
+            SwitchRow("说话时把麦克风的声音播到耳机", monOn,
+                "盒子、手机麦克风、蓝牙耳机麦克风都适用。用耳机麦克风时，监听走耳机的通话声道，不看下面的「播放到」") {
                 monOn = it
                 mon.enabled = it
             }

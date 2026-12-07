@@ -92,6 +92,42 @@ object Hub : GadgetBle.Listener {
             prefs.edit().putBoolean("mon_dsp", v).apply()
         }
 
+    /** The chat's hold-to-talk mic: "phone" (the phone's own), "headset" (a Bluetooth headset's) or "wired" (a wired headset's; PhoneMic). */
+    var talkMic by mutableStateOf("phone")
+        private set
+
+    fun chooseTalkMic(v: String) {
+        talkMic = v
+        prefs.edit().putString("talk_mic", v).apply()
+    }
+
+    /** The headset mic's call link: "auto" (LE Audio if offered, else HFP), "le" or "hfp" (PhoneMic.headsetDevice). */
+    var headsetLink by mutableStateOf("auto")
+        private set
+
+    fun chooseHeadsetLink(v: String) {
+        headsetLink = v
+        prefs.edit().putString("headset_link", v).apply()
+    }
+
+    /**
+     * Monitors a phone-side take (the phone's or the headset's mic) like a box turn: starts the output (main
+     * thread) and returns the sink for each recorded block (the mic's thread). call: the headset's mic, whose call
+     * link the monitor then plays on.
+     */
+    fun monitorTake(rate: Int, call: Boolean, to: android.media.AudioDeviceInfo? = null): (ShortArray, Int) -> Unit {
+        if (latency.active) return { _, _ -> }
+        val chain = if (monitorDsp && dsp.anyOn) Dsp.Chain(rate, dsp) else null
+        monitor.start(rate, call, to)?.let { log(it) }
+        return { pcm, n ->
+            if (chain == null) monitor.write(pcm, n) else chain.process(pcm, n).let { monitor.write(it, it.size) }
+        }
+    }
+
+    fun monitorTakeEnd() {
+        monitor.endTurn()?.let { log(it) }
+    }
+
     /** Loopback delay measurement (Latency.kt); monitoring pauses while it runs. */
     lateinit var latency: Latency
         private set
@@ -114,6 +150,8 @@ object Hub : GadgetBle.Listener {
         dsp = DspSettings.decode(prefs.getString("dsp", null))
         monitorDsp = prefs.getBoolean("mon_dsp", false)
         boxMic = prefs.getString("box_mic", "both") ?: "both"
+        talkMic = prefs.getString("talk_mic", "phone") ?: "phone"
+        headsetLink = prefs.getString("headset_link", "auto") ?: "auto"
         ble.bitrateKbps = prefs.getInt("bitrate", 32)
         ble.captureRate = prefs.getInt("rate", 16000)
         loadRecordings()

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -114,7 +116,9 @@ private fun TurnView(t: Turn) {
                     color = MaterialTheme.colorScheme.onPrimaryContainer)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                val src = when (t.source) { "box" -> "盒子"; "phone" -> "手机麦克风"; else -> "文字" }
+                val src = when (t.source) {
+                    "box" -> "盒子"; "phone" -> "手机麦克风"; "headset" -> "蓝牙耳机麦克风"; "wired" -> "有线耳机麦克风"; else -> "文字"
+                }
                 Text(src + (if (t.audio != null) " · ${t.format}" else "") +
                     (if (t.asrMs > 0) " · 识别 ${ms(t.asrMs)}" else ""), style = meta, color = dim)
                 if (t.audio != null) IconButton({ Talk.playFile(t.audio) }, Modifier.size(28.dp)) {
@@ -172,22 +176,99 @@ private fun LiveBar() {
 @Composable
 private fun InputBar() {
     val ctx = LocalContext.current
-    val mic = remember { PhoneMic() }
+    val mic = remember { PhoneMic(ctx) }
     var holding by remember { mutableStateOf(false) }
+    var ready by remember { mutableStateOf(false) }
     var level by remember { mutableDoubleStateOf(-90.0) }
     var text by remember { mutableStateOf("") }
+    // The headset with a mic and the call links it offers, looked up again every few seconds (earbuds come and go).
+    val link = Hub.headsetLink
+    var headset by remember { mutableStateOf(mic.headsetName(link)) }
+    var links by remember { mutableStateOf(mic.links()) }
+    LaunchedEffect(link) {
+        while (true) {
+            headset = mic.headsetName(link)
+            links = mic.links()
+            delay(3000)
+        }
+    }
+    val anyHeadset = links.first || links.second
+    val useHeadset = Hub.talkMic == "headset"
+    // A wired headset with a mic (USB-C or 3.5 mm), looked up again every second (plugged in and out).
+    var wiredName by remember { mutableStateOf(mic.wiredName()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            wiredName = mic.wiredName()
+            delay(1000)
+        }
+    }
+    val useWired = Hub.talkMic == "wired"
 
     LaunchedEffect(holding) {
         while (holding) {
             level = mic.levelDb
+            ready = mic.ready
+            mic.error?.let {
+                toast(ctx, it)
+                holding = false
+            }
             delay(80)
         }
+        ready = false
     }
 
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(bottom = 6.dp)) {
+            Text("按住说话用", style = MaterialTheme.typography.bodySmall)
+            FilterChip(!useHeadset && !useWired, { Hub.chooseTalkMic("phone") }, label = { Text("手机") })
+            FilterChip(useHeadset, {
+                if (!anyHeadset) toast(ctx, "没有连着带麦克风的蓝牙耳机") else Hub.chooseTalkMic("headset")
+            }, label = { Text("蓝牙耳机") }, enabled = anyHeadset || useHeadset)
+            FilterChip(useWired, {
+                if (wiredName == null) toast(ctx, "没有插着带麦克风的有线耳机") else Hub.chooseTalkMic("wired")
+            }, label = { Text("有线耳机") }, enabled = wiredName != null || useWired)
+        }
+        if (useWired) Text(if (wiredName == null) "有线耳机没插上（或没有麦克风）：按住说话会改用手机麦克风"
+            else "$wiredName：麦克风从耳机线上收，监听直接播回这副耳机（不看「播放到」）",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 6.dp))
+        if (useHeadset && headset != null) Text(headset!!, style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(bottom = 2.dp))
+        if (useHeadset) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(bottom = 4.dp)) {
+                Text("耳机连线", style = MaterialTheme.typography.bodySmall)
+                FilterChip(link == "auto", { Hub.chooseHeadsetLink("auto") }, label = { Text("自动") })
+                FilterChip(link == "le", { Hub.chooseHeadsetLink("le") }, label = { Text("LE Audio") },
+                    enabled = links.first || link == "le")
+                FilterChip(link == "hfp", { Hub.chooseHeadsetLink("hfp") }, label = { Text("HFP") },
+                    enabled = links.second || link == "hfp")
+            }
+            Text(when {
+                !anyHeadset -> "耳机没连上：按住说话会改用手机麦克风"
+                headset == null -> "这副耳机现在没有 ${if (link == "le") "LE Audio" else "HFP"}：按住说话会改用手机麦克风。" +
+                    if (link == "hfp") "开着 LE Audio 的耳机通常不提供 HFP，要先在耳机的 App（三星：Galaxy Wearable）关掉 LE Audio"
+                    else ""
+                else -> "按下后耳机切到通话模式（约 1 秒）：按钮变黄是在接通，变绿才开始录音和监听"
+            }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 6.dp))
+        }
+        // Yellow: the headset's call link is coming up (nothing is recorded yet). Green: recording and monitoring.
+        val connecting = holding && !ready
+        val bg = when {
+            connecting -> Color(0xFFF2B33D)
+            holding -> Color(0xFF2E9E5B)
+            else -> MaterialTheme.colorScheme.secondaryContainer
+        }
+        val fg = when {
+            connecting -> Color(0xFF2A1F00)
+            holding -> Color.White
+            else -> MaterialTheme.colorScheme.onSecondaryContainer
+        }
         Surface(
             shape = RoundedCornerShape(24.dp),
-            color = if (holding) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
+            color = bg,
             modifier = Modifier.fillMaxWidth().height(52.dp).pointerInput(Unit) {
                 detectTapGestures(onPress = {
                     if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -195,11 +276,22 @@ private fun InputBar() {
                         return@detectTapGestures
                     }
                     Talk.stopPlayback()
-                    val live = Talk.liveBegin("phone", mic.rate, "phone mic 16 kHz")
-                    mic.onPcm = if (live) { pcm, n -> Talk.liveAudio(pcm, n, mic.rate) } else null
-                    if (!mic.start()) {
+                    val wantLink = Hub.headsetLink
+                    val wantHeadset = Hub.talkMic == "headset" && mic.headsetDevice(wantLink) != null
+                    val wiredOut = if (Hub.talkMic == "wired" && mic.wiredInput() != null) mic.wiredOutput() else null
+                    val wantWired = Hub.talkMic == "wired" && mic.wiredInput() != null
+                    val source = when { wantHeadset -> "headset"; wantWired -> "wired"; else -> "phone" }
+                    val label = "$source mic 16 kHz"
+                    val live = Talk.liveBegin(source, mic.rate, label)
+                    val monitor = Hub.monitorTake(mic.rate, wantHeadset, wiredOut)
+                    mic.onPcm = { pcm, n ->
+                        monitor(pcm, n)
+                        if (live) Talk.liveAudio(pcm, n, mic.rate)
+                    }
+                    if (!mic.start(wantHeadset, wantLink, wantWired)) {
                         Talk.liveStop()
-                        toast(ctx, "手机麦克风打不开")
+                        Hub.monitorTakeEnd()
+                        toast(ctx, "麦克风打不开")
                         return@detectTapGestures
                     }
                     holding = true
@@ -208,20 +300,26 @@ private fun InputBar() {
                     holding = false
                     val pcm = mic.stop()
                     Talk.liveStop()
+                    Hub.monitorTakeEnd()
                     if (pcm.size < mic.rate * 3 / 10) {
-                        toast(ctx, "太短了，按住说话")
+                        toast(ctx, mic.error ?: "太短了，按住说话")
                         return@detectTapGestures
                     }
                     var peak = 1
                     for (v in pcm) peak = maxOf(peak, kotlin.math.abs(v.toInt()))
-                    val r = Hub.saveRecording("phone", pcm, mic.rate, "phone mic 16 kHz",
+                    val r = Hub.saveRecording(source, pcm, mic.rate, mic.formatLabel(),
                         (System.nanoTime() - t0) / 1e9, 0, 20 * kotlin.math.log10(peak / 32768.0), false)
-                    if (r != null) Talk.onRecording(r, "phone")
+                    if (r != null) Talk.onRecording(r, source)
                 })
             }) {
             Box(contentAlignment = Alignment.Center) {
-                Text(if (holding) "放开送出 · %.0f dBFS".format(level) else "按住用手机麦克风说话",
-                    color = if (holding) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer)
+                Text(when {
+                    connecting -> "正在接通耳机麦克风…先别说话"
+                    holding -> "已接通，说吧 · 放开送出 · %.0f dBFS".format(level)
+                    useHeadset && headset != null -> "按住用蓝牙耳机麦克风说话"
+                    useWired && wiredName != null -> "按住用有线耳机麦克风说话"
+                    else -> "按住用手机麦克风说话"
+                }, color = fg)
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {

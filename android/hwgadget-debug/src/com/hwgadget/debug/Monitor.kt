@@ -56,19 +56,27 @@ class Monitor(ctx: Context) {
 
     private val closer = Runnable { close() }
 
-    /** A live turn starts at this rate (main thread). */
-    fun start(r: Int): String? {
+    /** Whether the open track is a call-link one (see start). */
+    private var callTrack = false
+    /** The device start was told to play to (a wired headset), or null for the picked output. */
+    private var forcedId: Int? = null
+
+    /**
+     * A live turn starts at this rate (main thread). call: the turn records from a Bluetooth headset's mic, so the
+     * earbuds are on their call link: the monitor plays there too (a voice-call track), not to the chosen output.
+     */
+    fun start(r: Int, call: Boolean = false, to: android.media.AudioDeviceInfo? = null): String? {
         if (!enabled) return null
         main.removeCallbacks(closer)
         synchronized(lock) {
-            if (track != null && rate == r) return resetStats()
+            if (track != null && rate == r && callTrack == call && forcedId == to?.id) return resetStats()
         }
         close()
         val min = AudioTrack.getMinBufferSize(r, AF.CHANNEL_OUT_MONO, AF.ENCODING_PCM_16BIT)
         val t = try {
             AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setUsage(if (call) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AF.Builder().setEncoding(AF.ENCODING_PCM_16BIT).setSampleRate(r)
                     .setChannelMask(AF.CHANNEL_OUT_MONO).build())
@@ -80,12 +88,15 @@ class Monitor(ctx: Context) {
         } catch (e: Exception) {
             return "monitor: can't open the output (${e.message})"
         }
-        val dev = outputs().firstOrNull { it.label == outputLabel }?.device
+        // to: the wired headset whose mic the turn records from, so the voice comes back in its own earpieces.
+        val dev = to ?: if (call) null else outputs().firstOrNull { it.label == outputLabel }?.device
         if (dev != null) t.preferredDevice = dev
         t.play()
         synchronized(lock) {
             track = t
             rate = r
+            callTrack = call
+            forcedId = to?.id
         }
         resetStats()
         val routed = t.routedDevice
@@ -137,11 +148,13 @@ class Monitor(ctx: Context) {
     fun endTurn(): String? {
         if (track == null) return null
         main.removeCallbacks(closer)
-        main.postDelayed(closer, 5000)
-        synchronized(lock) {
+        val report = synchronized(lock) {
             val lat = if (latencyN > 0) "~%.0f ms output delay".format(latencySum / latencyN) else "delay unknown"
-            return "monitor: $lat" + if (dropped > 0) ", ${dropped * 1000 / maxOf(rate, 1)} ms dropped" else ""
+            "monitor: $lat" + if (dropped > 0) ", ${dropped * 1000 / maxOf(rate, 1)} ms dropped" else ""
         }
+        // A call-link track goes now: the earbuds go back to their music link for the reply.
+        if (callTrack) close() else main.postDelayed(closer, 5000)
+        return report
     }
 
     fun close() {
