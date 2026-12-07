@@ -95,9 +95,16 @@ class PhoneMic(ctx: Context) {
         wired -> "wired mic 16 kHz (" + (if (linkType == AudioDeviceInfo.TYPE_WIRED_HEADSET) "3.5 mm" else "USB") + ")"
         headset -> "headset mic 16 kHz (" + (if (linkType == AudioDeviceInfo.TYPE_BLE_HEADSET) "LE Audio" else "HFP") + ")"
         else -> "phone mic 16 kHz"
-    }
+    } + (fxInfo?.let { ", $it" } ?: "") + (if (gain != 1f) ", gain %+.0f dB".format(20 * Math.log10(gain.toDouble())) else "")
 
     private var linkType = 0
+    /** This turn's software gain (linear) and whether the phone/wired mic uses the phone's call processing. */
+    @Volatile private var gain = 1f
+    @Volatile private var callFx = false
+    /** The platform effects this turn got (e.g. "AEC+NS+AGC"), or null if none were asked for or offered. */
+    @Volatile var fxInfo: String? = null
+        private set
+    private val fx = mutableListOf<android.media.audiofx.AudioEffect>()
     /** The mic of the running (or last) turn: true = a wired headset's. */
     @Volatile var wired = false
         private set
@@ -107,8 +114,12 @@ class PhoneMic(ctx: Context) {
      * (wiredInput). False if the asked-for one isn't there.
      */
     @SuppressLint("MissingPermission")   // the caller asks for RECORD_AUDIO first
-    fun start(useHeadset: Boolean = false, link: String = "auto", useWired: Boolean = false): Boolean {
+    fun start(useHeadset: Boolean = false, link: String = "auto", useWired: Boolean = false,
+              gainDb: Int = 0, callFx: Boolean = false): Boolean {
         if (running) return true
+        gain = Math.pow(10.0, gainDb / 20.0).toFloat()
+        this.callFx = callFx
+        fxInfo = null
         val dev = if (useHeadset) headsetDevice(link) ?: return false else null
         val win = if (useWired) wiredInput() ?: return false else null
         headset = dev != null
@@ -143,7 +154,7 @@ class PhoneMic(ctx: Context) {
         }
         if (!running) return release()
         val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val src = if (dev != null) MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        val src = if (dev != null || callFx) MediaRecorder.AudioSource.VOICE_COMMUNICATION
             else MediaRecorder.AudioSource.VOICE_RECOGNITION
         val rec = try {
             AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, rate))
@@ -160,15 +171,18 @@ class PhoneMic(ctx: Context) {
                 ?.let { rec.preferredDevice = it }
         }
         if (wiredIn != null) rec.preferredDevice = wiredIn
+        if (callFx && dev == null) attachFx(rec.audioSessionId)
         rec.startRecording()
         ready = true
         val buf = ShortArray(rate / 50)
         val bytes = ByteArray(buf.size * 2)
+        val g = gain
         while (running) {
             val n = rec.read(buf, 0, buf.size)
             if (n <= 0) continue
             var e = 0.0
             for (i in 0 until n) {
+                if (g != 1f) buf[i] = (buf[i] * g).toInt().coerceIn(-32768, 32767).toShort()
                 e += buf[i].toDouble() * buf[i]
                 bytes[2 * i] = buf[i].toInt().toByte()
                 bytes[2 * i + 1] = (buf[i].toInt() shr 8).toByte()
@@ -178,8 +192,36 @@ class PhoneMic(ctx: Context) {
             onPcm?.invoke(buf, n)
         }
         rec.stop()
+        for (f in fx) f.release()
+        fx.clear()
         rec.release()
         release()
+    }
+
+    /**
+     * The platform's echo canceller, noise suppressor and AGC on this recording, each where the phone offers it
+     * (the voice-call source often brings its own too). fxInfo says which took.
+     */
+    private fun attachFx(session: Int) {
+        val got = mutableListOf<String>()
+        fun add(name: String, ok: Boolean, make: () -> android.media.audiofx.AudioEffect?) {
+            if (!ok) return
+            try {
+                make()?.let {
+                    it.enabled = true
+                    fx.add(it)
+                    if (it.enabled) got.add(name)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        add("AEC", android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
+            android.media.audiofx.AcousticEchoCanceler.create(session) }
+        add("NS", android.media.audiofx.NoiseSuppressor.isAvailable()) {
+            android.media.audiofx.NoiseSuppressor.create(session) }
+        add("AGC", android.media.audiofx.AutomaticGainControl.isAvailable()) {
+            android.media.audiofx.AutomaticGainControl.create(session) }
+        fxInfo = if (got.isEmpty()) "call source" else "call source + " + got.joinToString("+")
     }
 
     private fun fail(why: String) {

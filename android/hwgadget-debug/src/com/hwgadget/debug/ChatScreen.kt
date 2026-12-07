@@ -288,7 +288,7 @@ private fun InputBar() {
                         monitor(pcm, n)
                         if (live) Talk.liveAudio(pcm, n, mic.rate)
                     }
-                    if (!mic.start(wantHeadset, wantLink, wantWired)) {
+                    if (!mic.start(wantHeadset, wantLink, wantWired, Hub.phoneMicGainDb, Hub.phoneMicCallFx)) {
                         Talk.liveStop()
                         Hub.monitorTakeEnd()
                         toast(ctx, "麦克风打不开")

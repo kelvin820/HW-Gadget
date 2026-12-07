@@ -101,6 +101,29 @@ object Hub : GadgetBle.Listener {
         prefs.edit().putString("talk_mic", v).apply()
     }
 
+    /**
+     * The phone-side mics' gain (phone, Bluetooth headset, wired headset; not the box's), dB, applied to each block as
+     * it's recorded, before the monitor, Live and the saved take: -30..+12, 0 = as recorded.
+     */
+    var phoneMicGainDb by mutableStateOf(0); private set
+
+    fun choosePhoneMicGain(v: Int) {
+        phoneMicGainDb = v
+        prefs.edit().putInt("phone_mic_gain", v).apply()
+    }
+
+    /**
+     * The phone's own call processing on the phone and wired mics: the voice-call source plus the platform's echo
+     * canceller, noise suppressor and AGC where offered. Off: the raw speech-recognition source. (The Bluetooth
+     * headset is always on its call link, so always processed.)
+     */
+    var phoneMicCallFx by mutableStateOf(false); private set
+
+    fun choosePhoneMicCallFx(v: Boolean) {
+        phoneMicCallFx = v
+        prefs.edit().putBoolean("phone_mic_fx", v).apply()
+    }
+
     /** The headset mic's call link: "auto" (LE Audio if offered, else HFP), "le" or "hfp" (PhoneMic.headsetDevice). */
     var headsetLink by mutableStateOf("auto")
         private set
@@ -152,6 +175,8 @@ object Hub : GadgetBle.Listener {
         boxMic = prefs.getString("box_mic", "both") ?: "both"
         talkMic = prefs.getString("talk_mic", "phone") ?: "phone"
         headsetLink = prefs.getString("headset_link", "auto") ?: "auto"
+        phoneMicGainDb = prefs.getInt("phone_mic_gain", 0)
+        phoneMicCallFx = prefs.getBoolean("phone_mic_fx", false)
         ble.bitrateKbps = prefs.getInt("bitrate", 32)
         ble.captureRate = prefs.getInt("rate", 16000)
         loadRecordings()

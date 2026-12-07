@@ -42,6 +42,7 @@ fun DeviceScreen() {
     val outs = remember { Talk.outputs().map { it.label } }
     var wanted by remember { mutableStateOf(ble.isWanted) }
     var boxMic by remember { mutableStateOf(Hub.boxMic) }
+    var phoneGain by remember { mutableFloatStateOf(Hub.phoneMicGainDb.toFloat()) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
         Text("设备", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 12.dp))
@@ -85,6 +86,20 @@ fun DeviceScreen() {
             Text("即时切换（20 ms 淡入淡出）。电平是切换「之前」每颗麦克风各自的音量：用手指压住一颗，它的条会掉下去，" +
                 "就知道哪颗是 1 号。盒子重开机会回到两颗平均，App 连上时会再送一次。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        Section("手机端麦克风（对话页按住说话：手机、蓝牙耳机、有线耳机）") {
+            Text("增益：%+d dB（0 = 原样；只影响手机端麦克风，不影响盒子）".format(phoneGain.toInt()),
+                style = MaterialTheme.typography.bodyLarge)
+            Slider(phoneGain, { phoneGain = Math.round(it).toFloat() }, valueRange = -30f..12f, steps = 41,
+                onValueChangeFinished = { Hub.choosePhoneMicGain(phoneGain.toInt()) })
+            Text("每一块录到就乘上这个增益，监听、实时识别和存下的录音都套用。有线耳机太大声先调到 -12 ~ -18 dB。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            SwitchRow("手机的通话处理（回声消除 + 降噪 + 自动增益）", Hub.phoneMicCallFx,
+                "用于手机麦克风和有线耳机：改用通话音源，并开系统的 AEC / NS / AGC（手机有提供的才会开，录音格式里会注明）。" +
+                    "关掉 = 原始的语音识别音源。蓝牙耳机一直在通话连线上，本来就有处理") {
+                Hub.choosePhoneMicCallFx(it)
+            }
         }
 
         Section("耳机实时监听") {
