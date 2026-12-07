@@ -14,8 +14,8 @@ CP="$CP;$(jar org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.10.2 '*.jar');
 out="$(cygpath -m "$here")/build/dsp-cli"
 mkdir -p "$out"
 src="$(cygpath -m "$here")/src/com/hwgadget/debug/Dsp.kt"
-if [ ! -f "$out/dsp-cli.jar" ] || [ "$src" -nt "$out/dsp-cli.jar" ] || [ "$(cygpath -m "$here")/tools/DspCli.kt" -nt "$out/dsp-cli.jar" ]; then
+if [ ! -f "$out/dsp-cli.jar" ] || [ "$src" -nt "$out/dsp-cli.jar" ] || [ "$(dirname "$src")/Cer.kt" -nt "$out/dsp-cli.jar" ] || [ "$(cygpath -m "$here")/tools/DspCli.kt" -nt "$out/dsp-cli.jar" ]; then
   "$JAVA" -cp "$CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -cp "$STD" \
-    -d "$out/dsp-cli.jar" "$src" "$(cygpath -m "$here")/tools/DspCli.kt" 2>&1 | grep -v "^warning: unable to find kotlin-stdlib" || true
+    -d "$out/dsp-cli.jar" "$src" "$(dirname "$src")/Cer.kt" "$(cygpath -m "$here")/tools/DspCli.kt" 2>&1 | grep -v "^warning: unable to find kotlin-stdlib" || true
 fi
 "$JAVA" -cp "$out/dsp-cli.jar;$STD" DspCliKt "$@"

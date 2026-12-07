@@ -111,10 +111,11 @@ object Talk {
         turns.add(t)
         run(t) { c ->
             var pcm = r.pcm()
+            val prompt = Ai.asrPrompt(c, pcm, r.rate)   // judged on the raw take (re-voicing would hide a whisper)
             if (c.asrProcessed && Hub.dsp.anyOn) pcm = Dsp.Chain(r.rate, Hub.dsp).processAll(pcm)
             main.post { t.stage = "识别中…" }
             val t0 = System.nanoTime()
-            val heard = Ai.asr(c).transcribe(pcm, r.rate, c.asrModel, c.asrPrompt)
+            val heard = Ai.asr(c).transcribe(pcm, r.rate, c.asrModel, prompt)
             main.post {
                 t.asrMs = (System.nanoTime() - t0) / 1_000_000
                 t.heard = heard
@@ -299,10 +300,11 @@ object Talk {
             t.error = null
             run(t) { c ->
                 var pcm = Wav.read(f)
+                val prompt = Ai.asrPrompt(c, pcm, t.rate)   // judged on the raw take (re-voicing would hide a whisper)
                 if (c.asrProcessed && Hub.dsp.anyOn) pcm = Dsp.Chain(t.rate, Hub.dsp).processAll(pcm)
                 main.post { t.stage = "识别中…" }
                 val t0 = System.nanoTime()
-                val heard = Ai.asr(c).transcribe(pcm, t.rate, c.asrModel, c.asrPrompt)
+                val heard = Ai.asr(c).transcribe(pcm, t.rate, c.asrModel, prompt)
                 main.post { t.asrMs = (System.nanoTime() - t0) / 1_000_000; t.heard = heard }
                 heard
             }

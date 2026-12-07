@@ -1,0 +1,197 @@
+<title>氣音 ASR 測試流程</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: one readable column, numbered steps as a real sequence, sentence cards set off as the material to read aloud */
+:root {
+  --bg: #f6f7f5; --surface: #ffffff; --fg: #1d2320; --muted: #5d6862; --line: #d9ded9;
+  --accent: #2f6f5e; --accent-soft: #e3efe9; --warn: #9a5b13; --warn-soft: #fbf0df;
+  --sans: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #141816; --surface: #1c211e; --fg: #e4e9e5; --muted: #9aa6a0; --line: #2f3833;
+  --accent: #7cc4ab; --accent-soft: #20332b; --warn: #e6b36d; --warn-soft: #33281a; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #141816; --surface: #1c211e; --fg: #e4e9e5; --muted: #9aa6a0; --line: #2f3833;
+  --accent: #7cc4ab; --accent-soft: #20332b; --warn: #e6b36d; --warn-soft: #33281a; color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 16px; line-height: 1.7; }
+.wrap { max-width: 760px; margin: 0 auto; padding-block: 32px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+h1 { font-size: 1.75rem; line-height: 1.3; margin: 0 0 6px; text-wrap: balance; }
+h2 { font-size: 1.25rem; margin: 40px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); text-wrap: balance; }
+h3 { font-size: 1.05rem; margin: 24px 0 8px; }
+p, li { max-width: 65ch; }
+.lede { color: var(--muted); margin: 0; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 14px; font-size: .9rem; color: var(--muted); }
+.meta b { color: var(--fg); font-weight: 500; }
+ui { font-weight: 500; background: var(--accent-soft); color: var(--accent); padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
+ol.steps { list-style: none; padding: 0; margin: 0; counter-reset: s; display: grid; gap: 14px; }
+ol.steps > li { counter-increment: s; position: relative; padding-left: 40px; }
+ol.steps > li::before { content: counter(s); position: absolute; left: 0; top: 2px; width: 26px; height: 26px; border-radius: 50%;
+  background: var(--accent); color: var(--bg); font: 600 .85rem/26px var(--mono); text-align: center; }
+ol.steps ul { margin: 6px 0 0; padding-left: 20px; }
+.note { background: var(--warn-soft); border-left: 3px solid var(--warn); padding: 10px 14px; border-radius: 0 6px 6px 0; margin: 16px 0; }
+.note b { color: var(--warn); }
+.tablewrap { overflow-x: auto; margin: 12px 0; }
+table { border-collapse: collapse; width: 100%; font-size: .95rem; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: .8rem; letter-spacing: .04em; color: var(--muted); font-weight: 500; }
+td.num, th.num { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.sent { font-size: 1.05rem; }
+td.blank { min-width: 72px; }
+.tag { display: inline-block; font-size: .75rem; padding: 0 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.core { border-color: var(--accent); color: var(--accent); }
+.sheet { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; }
+code { font-family: var(--mono); font-size: .9em; }
+</style>
+
+<div class="wrap">
+  <h1>氣音 ASR 測試流程</h1>
+  <p class="lede">用 HW-Gadget App 和盒子錄氣音，比較三件事：DSP 處理（濁化、共振峰下移）、「氣音提示」提示詞、換 ASR 模型，各能讓識別錯字率（CER）下降多少。</p>
+  <div class="meta">
+    <span>需要：<b>盒子 + 已裝新版 App 的手機</b></span>
+    <span>時間：<b>約 40–60 分鐘</b></span>
+    <span>ASR 請求：<b>約 80 次</b></span>
+  </div>
+
+  <div class="note"><b>開始前</b>　API key 已經設定在手機上，不需要也不要去改「管线」頁的 API keys。App 介面是簡體字，下面標成<ui>這樣</ui>的就是畫面上的按鈕或選項名稱。</div>
+
+  <h2>一、測試句子</h2>
+  <p>錄音時照著念。之後要把同一句話打進 App 當「標準答案」：簡體或繁體都可以，App 會自動統一；<b>數字請照下面寫成中文字</b>（例如「七点四十五」，不要打「7:45」）。</p>
+  <p>標 <span class="tag core">必錄</span> 的 7 句是本次主要測試；其他句子有空再錄。</p>
+
+  <div class="tablewrap"><table>
+    <thead><tr><th class="num">#</th><th>句子（標準答案）</th><th>測什麼</th><th></th></tr></thead>
+    <tbody>
+      <tr><td class="num">1</td><td class="sent">妈妈骑马，马慢，妈妈骂马。</td><td>只靠聲調區分（氣音沒有聲調，最難）</td><td><span class="tag core">必錄</span></td></tr>
+      <tr><td class="num">2</td><td class="sent">我想买一把伞，不想卖。</td><td>只靠聲調區分</td><td></td></tr>
+      <tr><td class="num">3</td><td class="sent">这是汤，不是糖。</td><td>只靠聲調區分</td><td></td></tr>
+      <tr><td class="num">4</td><td class="sent">请问是十四号还是四十号？</td><td>聲調 + 數字</td><td><span class="tag core">必錄</span></td></tr>
+      <tr><td class="num">5</td><td class="sent">四十四只石狮子是死的。</td><td>平翹舌</td><td><span class="tag core">必錄</span></td></tr>
+      <tr><td class="num">6</td><td class="sent">老刘的牛奶留在楼下了。</td><td>n / l</td><td></td></tr>
+      <tr><td class="num">7</td><td class="sent">陈先生和程先生今天都在船上。</td><td>前後鼻音</td><td></td></tr>
+      <tr><td class="num">8</td><td class="sent">他把兔子肚子里的东西都倒掉了。</td><td>送氣 t / 不送氣 d</td><td></td></tr>
+      <tr><td class="num">9</td><td class="sent">明天早上七点四十五分，在三号门集合。</td><td>數字、時間</td><td><span class="tag core">必錄</span></td></tr>
+      <tr><td class="num">10</td><td class="sent">这件衣服打七折，原价一百一十八元。</td><td>數字、價格</td><td></td></tr>
+      <tr><td class="num">11</td><td class="sent">下周我们去鄂尔多斯参加锂电池研讨会。</td><td>專有名詞</td><td><span class="tag core">必錄</span></td></tr>
+      <tr><td class="num">12</td><td class="sent">请把蓝牙耳机的固件升级到二点四版本。</td><td>技術用語</td><td></td></tr>
+      <tr><td class="num">13</td><td class="sent">用 Gemini 把这份 PPT 翻译成日文。</td><td>中英夾雜</td><td></td></tr>
+      <tr><td class="num">14</td><td class="sent">音量调小一点。</td><td>短指令（幾乎沒有上下文）</td><td><span class="tag core">必錄</span></td></tr>
+      <tr><td class="num">15</td><td class="sent">下一首。</td><td>超短指令</td><td></td></tr>
+      <tr><td class="num">16</td><td class="sent">今天下午三点的会议改到明天上午十点，地点还是在二楼的小会议室，请大家准时参加。</td><td>長句（上下文多，當基準）</td><td><span class="tag core">必錄</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>二、準備</h2>
+  <ol class="steps">
+    <li>打開盒子，手機打開 HW-Gadget App。在<ui>对话</ui>頁確認左上角顯示<ui>盒子已连接</ui>。</li>
+    <li>在<ui>对话</ui>頁把右上角的<ui>自动回答</ui>關掉。關掉後錄音只會存進<ui>实验</ui>頁，不會去問 AI、也不會播回答。</li>
+    <li>到<ui>管线</ui>頁的<ui>语音识别 ASR</ui>區塊確認：
+      <ul>
+        <li><ui>模型</ui>是 <code>gemini-3.5-flash-lite</code>（第五部分會換）。</li>
+        <li><ui>气音提示</ui>選<ui>自动（听出是气音才加）</ui>。</li>
+        <li><ui>识别前先经过处理链</ui>關掉。</li>
+      </ul>
+    </li>
+    <li>找一個安靜的房間。盒子拿在平常戴的位置，離嘴的距離整場測試保持一樣。</li>
+  </ol>
+
+  <h2>三、錄音（每錄一句就填一次答案）</h2>
+  <p>錄完一句馬上填答案，才不會搞混哪一段是哪一句。</p>
+  <ol class="steps">
+    <li><b>錄一句：</b>按住盒子的按鍵，用<b>真正的氣音</b>（完全不出聲帶的悄悄話）念一句，念完放開。句子前後各留約半秒。</li>
+    <li>切到<ui>实验</ui>頁。捲到頁面下方的<ui>全部录音</ui>清單，點最新的那一段（清單第一個），頁面頂端就會換成這段。按<ui>播放</ui>聽一次，確認整句都錄到、沒有被截掉；錄壞了就按<ui>删除这段</ui>重錄。</li>
+    <li>看波形下方的<ui>判断：</ui>那一行，記到第七部分的表格裡（氣音／正常發聲，和括號裡的百分比）。</li>
+    <li>往下捲到<ui>气音方案对比（用 CER 打分）</ui>，在<ui>这段实际说的话（标准答案）</ui>打上這句的標準答案。會自動存檔，不用按儲存。</li>
+    <li>回到盒子錄下一句。重複 1–4，錄完下面三組：
+      <ul>
+        <li><b>A 組（必做）：</b>7 句必錄句，全部用<b>真氣音</b>。</li>
+        <li><b>B 組（必做）：</b>第 1、9、16 句，用<b>正常音量說話</b>。這組是對照，看正常聲音的錯字率。</li>
+        <li><b>C 組（有空再做）：</b>7 句必錄句，用<b>很小聲但有出聲帶</b>的方式（像在圖書館講話，聽得到一點音高）。</li>
+      </ul>
+    </li>
+  </ol>
+  <div class="note"><b>注意</b>　氣音要一致：整組都用同樣的氣音力度。如果某句不小心出了聲，刪掉重錄。</div>
+
+  <h2>四、批次評測</h2>
+  <ol class="steps">
+    <li>在<ui>实验</ui>頁找到<ui>批次评测（平均 CER）</ui>（在<ui>气音方案对比</ui>下面、<ui>处理链</ui>上面）。確認<ui>有标准答案的录音</ui>的段數跟你錄的一樣（A+B 組是 10 段）。</li>
+    <li>處理方式保持預設勾選的三種：<ui>原始</ui>、<ui>浊化 + AGC</ui>、<ui>下移 10% + AGC</ui>。</li>
+    <li>打開<ui>气音提示有／没有各跑一次</ui>。畫面會顯示總請求數（10 段 × 6 = 60 次）。</li>
+    <li>按<ui>开始批次评测</ui>，等全部跑完（約 3–5 分鐘），畫面不要切走。</li>
+    <li>每一行結果是「處理方式 + 有沒有提示」，顯示<ui>CER 全部</ui>、<ui>气音</ui>、正常三個數字，最好的那行標 ★。<b>把整個結果截圖</b>，並把數字填進第七部分的表 2。</li>
+    <li>如果有失敗的請求（行尾會顯示失敗數），記下來，必要時再按一次開始。</li>
+  </ol>
+
+  <h2>五、換模型再跑一次</h2>
+  <ol class="steps">
+    <li>到<ui>管线</ui>頁，把 ASR 的<ui>模型</ui>改成 <code>gemini-3.8-flash</code>。</li>
+    <li>回到<ui>批次评测</ui>，只勾<ui>原始</ui>，<ui>气音提示有／没有各跑一次</ui>保持打開（10 段 × 2 = 20 次）。按開始，跑完截圖、填表 3。</li>
+    <li>測完把<ui>管线</ui>的模型改回 <code>gemini-3.5-flash-lite</code>。</li>
+  </ol>
+
+  <h2>六、主觀聽感（約 5 分鐘）</h2>
+  <ol class="steps">
+    <li>在<ui>实验</ui>頁選 A 組第 16 句。在<ui>处理链（手机端，原始录音一律保留）</ui>區塊打開<ui>浊化（LPC）</ui>，<ui>音高</ui>選 140 Hz（男聲）或 220 Hz（女聲）。</li>
+    <li>按<ui>听：原始</ui>切成<ui>听：处理后</ui>，按<ui>播放</ui>。</li>
+    <li>記下：聽不聽得懂、像不像人聲、有沒有爆音或斷續。再把<ui>浊化（LPC）</ui>關掉。</li>
+  </ol>
+
+  <h2>七、紀錄表</h2>
+  <p>填好後連同截圖一起回傳。</p>
+
+  <h3>表 1　每段錄音的判斷</h3>
+  <div class="tablewrap sheet"><table>
+    <thead><tr><th>組</th><th class="num">句</th><th>判斷（氣音／正常發聲）</th><th class="num">有音高的幀 %</th><th>備註</th></tr></thead>
+    <tbody>
+      <tr><td>A 氣音</td><td class="num">1</td><td class="blank"></td><td class="blank"></td><td class="blank"></td></tr>
+      <tr><td>A 氣音</td><td class="num">4</td><td></td><td></td><td></td></tr>
+      <tr><td>A 氣音</td><td class="num">5</td><td></td><td></td><td></td></tr>
+      <tr><td>A 氣音</td><td class="num">9</td><td></td><td></td><td></td></tr>
+      <tr><td>A 氣音</td><td class="num">11</td><td></td><td></td><td></td></tr>
+      <tr><td>A 氣音</td><td class="num">14</td><td></td><td></td><td></td></tr>
+      <tr><td>A 氣音</td><td class="num">16</td><td></td><td></td><td></td></tr>
+      <tr><td>B 正常</td><td class="num">1</td><td></td><td></td><td></td></tr>
+      <tr><td>B 正常</td><td class="num">9</td><td></td><td></td><td></td></tr>
+      <tr><td>B 正常</td><td class="num">16</td><td></td><td></td><td></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>表 2　批次評測（gemini-3.5-flash-lite）</h3>
+  <div class="tablewrap sheet"><table>
+    <thead><tr><th>處理方式</th><th>氣音提示</th><th class="num">CER 全部</th><th class="num">CER 氣音</th><th class="num">CER 正常</th><th class="num">失敗</th></tr></thead>
+    <tbody>
+      <tr><td>原始</td><td>沒有</td><td class="blank"></td><td class="blank"></td><td class="blank"></td><td class="blank"></td></tr>
+      <tr><td>原始</td><td>有</td><td></td><td></td><td></td><td></td></tr>
+      <tr><td>浊化 + AGC</td><td>沒有</td><td></td><td></td><td></td><td></td></tr>
+      <tr><td>浊化 + AGC</td><td>有</td><td></td><td></td><td></td><td></td></tr>
+      <tr><td>下移 10% + AGC</td><td>沒有</td><td></td><td></td><td></td><td></td></tr>
+      <tr><td>下移 10% + AGC</td><td>有</td><td></td><td></td><td></td><td></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>表 3　換模型（gemini-3.8-flash）</h3>
+  <div class="tablewrap sheet"><table>
+    <thead><tr><th>處理方式</th><th>氣音提示</th><th class="num">CER 全部</th><th class="num">CER 氣音</th><th class="num">CER 正常</th><th class="num">失敗</th></tr></thead>
+    <tbody>
+      <tr><td>原始</td><td>沒有</td><td class="blank"></td><td class="blank"></td><td class="blank"></td><td class="blank"></td></tr>
+      <tr><td>原始</td><td>有</td><td></td><td></td><td></td><td></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>表 4　浊化聽感</h3>
+  <div class="tablewrap sheet"><table>
+    <thead><tr><th>音高</th><th>聽得懂嗎</th><th>像人聲嗎</th><th>爆音／斷續</th><th>其他</th></tr></thead>
+    <tbody><tr><td class="num">___ Hz</td><td class="blank"></td><td class="blank"></td><td class="blank"></td><td class="blank"></td></tr></tbody>
+  </table></div>
+
+  <h2>八、結果怎麼看</h2>
+  <ul>
+    <li><b>表 2 的「有提示」比「沒有」低多少：</b>代表氣音提示詞有沒有用。</li>
+    <li><b>表 2 的「浊化」「下移」比「原始」低多少：</b>代表 DSP 處理有沒有用。</li>
+    <li><b>表 3 比表 2 同一行低多少：</b>代表換更大的模型有沒有用。</li>
+    <li>如果處理之間只差 1–3 個百分點、換模型差 10 個點以上，就表示下一步應該把力氣放在換 ASR（例如豆包），而不是處理演算法。</li>
+    <li>表 1 如果有氣音被判成「正常發聲」，或正常聲音被判成「氣音」，代表偵測門檻要調，請特別標出來。</li>
+  </ul>
+</div>

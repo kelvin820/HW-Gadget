@@ -164,6 +164,7 @@ object Hub : GadgetBle.Listener {
 
     fun delete(r: Recording) {
         r.file.delete()
+        java.io.File(r.file.parentFile, r.file.nameWithoutExtension + ".ref.txt").delete()   // its CER reference text
         prefs.edit().remove("meta_" + r.file.name).apply()
         recordings.remove(r)
         ui?.onRecordings(null)

@@ -107,6 +107,12 @@ data class AiConfig(
     val compareModels: String = "gemini-3.8-flash, gemini-3.5-transcribe",
     /** A cloud TTS that fails (quota, network) is spoken by the phone's own engine instead (AndroidTts). */
     val ttsFallback: Boolean = true,
+    /**
+     * The whisper hint added to the ASR prompt: "off", "auto" (when the take has no pitch: Dsp.voicedShare) or
+     * "always".
+     */
+    val whisperMode: String = "auto",
+    val whisperHint: String = DEFAULT_WHISPER_HINT,
 ) {
     fun toJson(): String = JSONObject().apply {
         put("mode", mode); put("liveModel", liveModel)
@@ -116,7 +122,7 @@ data class AiConfig(
         put("historyTurns", historyTurns)
         put("ttsProvider", ttsProvider); put("ttsModel", ttsModel); put("ttsVoice", ttsVoice); put("ttsOn", ttsOn)
         put("output", output ?: JSONObject.NULL); put("stream", stream); put("compareModels", compareModels)
-        put("ttsFallback", ttsFallback)
+        put("ttsFallback", ttsFallback); put("whisperMode", whisperMode); put("whisperHint", whisperHint)
     }.toString()
 
     val live get() = mode == "live"
@@ -129,6 +135,9 @@ data class AiConfig(
         const val DEFAULT_ASR_PROMPT = "Transcribe this audio exactly as spoken, in the language spoken (Chinese in " +
             "simplified characters). It may be whispered. Output only the transcript, no notes. If nothing is said, " +
             "output nothing."
+        const val DEFAULT_WHISPER_HINT = "The speaker is whispering, so there is no pitch and Mandarin tones can't " +
+            "be heard. Work out each word from the consonants, the vowels and the context: pick the words that make " +
+            "the most sense together, don't leave out quiet words, and write numbers in Chinese characters."
         const val DEFAULT_SYSTEM = "你是用户耳机里的语音助手。回答简短、口语化，一般一到三句话，不用 Markdown、列表或表情符号，" +
             "因为回答会被朗读出来。用户用什么语言，就用什么语言回答。"
 
@@ -155,7 +164,9 @@ data class AiConfig(
                     j.optString("ttsVoice", d.ttsVoice), j.optBoolean("ttsOn", d.ttsOn),
                     if (j.isNull("output")) null else j.optString("output"),
                     j.optBoolean("stream", d.stream), j.optString("compareModels", d.compareModels),
-                    j.optBoolean("ttsFallback", d.ttsFallback))
+                    j.optBoolean("ttsFallback", d.ttsFallback),
+                    whisperMode = j.optString("whisperMode", d.whisperMode),
+                    whisperHint = j.optString("whisperHint", d.whisperHint))
             } catch (_: Exception) {
                 AiConfig()
             }
@@ -191,6 +202,21 @@ object Ai {
     fun hasKey(provider: String) = key(provider) != null
 
     fun asr(c: AiConfig) = provider(c.asrProvider)?.asr ?: throw AiError("no ASR in ${c.asrProvider}")
+    /** Whether a take sounds whispered: under 25% of its speech frames have a pitch (null: too little speech). */
+    fun isWhisper(pcm: ShortArray, rate: Int): Boolean? {
+        val (share, frames) = Dsp.voicedShare(pcm, rate)
+        return if (frames < 20) null else share < 0.25
+    }
+
+    /** The ASR prompt for this take: c.asrPrompt, plus the whisper hint as c.whisperMode says. */
+    fun withHint(c: AiConfig) = c.asrPrompt + "\n" + c.whisperHint
+
+    fun asrPrompt(c: AiConfig, pcm: ShortArray, rate: Int): String = when (c.whisperMode) {
+        "always" -> withHint(c)
+        "auto" -> if (isWhisper(pcm, rate) == true) withHint(c) else c.asrPrompt
+        else -> c.asrPrompt
+    }
+
     fun llm(c: AiConfig) = provider(c.llmProvider)?.llm ?: throw AiError("no LLM in ${c.llmProvider}")
     /** The TTS for c: a cloud one wrapped with the phone's own as its fallback when c.ttsFallback. */
     fun tts(c: AiConfig): TtsEngine {

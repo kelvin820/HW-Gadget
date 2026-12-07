@@ -2,6 +2,7 @@
 //   DspCli in.wav out.wav [settings]      settings: DspSettings.encode() form, e.g. 1,100,1,12,1,6,1,-20,24,1
 //   DspCli --selftest                     synthetic checks (filters, NS, AGC, limiter, alignment)
 // Built with tools/dsp-cli.sh.
+import com.hwgadget.debug.Cer
 import com.hwgadget.debug.Dsp
 import com.hwgadget.debug.DspSettings
 import java.io.File
@@ -114,7 +115,74 @@ fun selftest() {
         val ag = Dsp.Chain(rate, off.copy(agc = true, agcTargetDb = -20, agcMaxDb = 24)).processAll(bursts)
         val last = rmsDb(ag, rate * 3, rate * 3 + rate / 2)
         check("agc: -40 dBFS bursts toward -20", last in -23.0..-17.0, "last burst %.1f dBFS".format(last))
+        // Formant shift -10%: a 2 kHz tone comes out at ~1.8 kHz, a 3 kHz noise band at ~2.7 kHz, level kept.
+        fun peakHz(x: ShortArray): Double {
+            val sp = Dsp.spectrogram(x.copyOfRange(rate / 4, x.size - rate / 4), rate, 50)
+            val avg = DoubleArray(sp[0].size)
+            for (col in sp) for (k in col.indices) avg[k] += Math.pow(10.0, col[k] / 10.0)
+            val nfft = (sp[0].size - 1) * 2
+            return avg.indices.maxByOrNull { avg[it] }!!.toDouble() * rate / nfft
+        }
+        val fs = off.copy(shift = true, shiftPct = 10)
+        val t2 = tone(rate, 2000.0, 1.0, 0.2)
+        val s2 = Dsp.Chain(rate, fs).processAll(t2)
+        check("shift: 2 kHz tone -> ~1.8 kHz", peakHz(s2) in 1740.0..1860.0, "peak %.0f Hz".format(peakHz(s2)))
+        check("shift: tone level kept", abs(rmsDb(s2, rate / 4, rate * 3 / 4) - rmsDb(t2, rate / 4, rate * 3 / 4)) < 3,
+            "%+.1f dB".format(rmsDb(s2, rate / 4, rate * 3 / 4) - rmsDb(t2, rate / 4, rate * 3 / 4)))
+        val band = Dsp.Chain(rate, off.copy(hpf = true, hpfHz = 2500, presence = false)).processAll(
+            ShortArray(rate * 2) { (rnd.nextGaussian() * 2000).toInt().toShort() })
+        val bandLp = ShortArray(band.size)   // crude 2.5-3.5 kHz band: a one-pole low-pass at 3.5 kHz after the HPF
+        var z = 0.0
+        val a = 1 - kotlin.math.exp(-2 * PI * 3500 / rate)
+        for (i in band.indices) { z += a * (band[i] - z); bandLp[i] = z.toInt().toShort() }
+        val sb = Dsp.Chain(rate, fs).processAll(bandLp)
+        fun centroid(x: ShortArray): Double {
+            val sp = Dsp.spectrogram(x.copyOfRange(rate / 4, x.size - rate / 4), rate, 80)
+            val nfft = (sp[0].size - 1) * 2
+            var num = 0.0; var den = 0.0
+            for (col in sp) for (k in col.indices) { val p = Math.pow(10.0, col[k] / 10.0); num += p * k * rate / nfft; den += p }
+            return num / den
+        }
+        val c0 = centroid(bandLp); val c1 = centroid(sb)
+        check("shift: noise band centroid down ~10%", c1 / c0 in 0.86..0.94, "%.0f -> %.0f Hz (x%.2f)".format(c0, c1, c1 / c0))
+        // Re-voicing: a synthetic whisper (noise through 700 / 1200 Hz resonators, in 0.4 s bursts) comes out with a
+        // pitch; a hiss (noise over 4 kHz) stays noise; the level stays near. The detector tells voiced from whisper.
+        fun resonate(x: DoubleArray, hz: Double, bw: Double): DoubleArray {
+            val rr = kotlin.math.exp(-PI * bw / rate)
+            val a1 = -2 * rr * kotlin.math.cos(2 * PI * hz / rate); val a2 = rr * rr
+            val y = DoubleArray(x.size)
+            for (i in x.indices) y[i] = x[i] - a1 * (if (i > 0) y[i - 1] else 0.0) - a2 * (if (i > 1) y[i - 2] else 0.0)
+            return y
+        }
+        fun bursts(src: DoubleArray, level: Double): ShortArray {
+            val y = resonate(resonate(src, 700.0, 120.0), 1200.0, 150.0)
+            var e = 0.0; for (v in y) e += v * v
+            val g = level / sqrt(e / y.size)
+            return ShortArray(y.size) { i -> if ((i / (rate * 2 / 5)) % 2 == 0) (y[i] * g).toInt().toShort() else (rnd.nextGaussian() * 30).toInt().toShort() }
+        }
+        val whisper = bursts(DoubleArray(rate * 2) { rnd.nextGaussian() }, 3000.0)
+        val voiced = bursts(DoubleArray(rate * 2) { if (it % (rate / 140) == 0) 10.0 else 0.0 }, 3000.0)
+        val vw = Dsp.voicedShare(whisper, rate).first
+        val vv = Dsp.voicedShare(voiced, rate).first
+        check("detect: voiced speech has pitch", vv > 0.6, "%.2f".format(vv))
+        check("detect: whisper has none", vw < 0.15, "%.2f".format(vw))
+        val vs = off.copy(voice = true, voiceF0 = 140)
+        val rv = Dsp.Chain(rate, vs).processAll(whisper)
+        val vr = Dsp.voicedShare(rv, rate).first
+        check("voicing: whisper comes out voiced", vr > 0.5, "%.2f".format(vr))
+        val lv = rmsDb(rv) - rmsDb(whisper)
+        check("voicing: level kept", abs(lv) < 4, "%+.1f dB".format(lv))
+        val hissSrc = Dsp.Chain(rate, off.copy(hpf = true, hpfHz = 4000)).processAll(
+            Dsp.Chain(rate, off.copy(hpf = true, hpfHz = 4000)).processAll(ShortArray(rate) { (rnd.nextGaussian() * 3000).toInt().toShort() }))
+        val hv = Dsp.Chain(rate, vs).processAll(hissSrc)
+        val hs = Dsp.voicedShare(hv, rate).first
+        check("voicing: hiss stays noise", hs < 0.2, "%.2f".format(hs))
     }
+    // CER
+    check("cer: identical", Cer.score("今天天气很好。", "今天天气很好").first == 0.0, "")
+    check("cer: one substitution of 6", Cer.score("今天天气很好", "今天天气真好").second == 1, "")
+    check("cer: punctuation and case ignored", Cer.score("Hello, World!", "hello world").first == 0.0, "")
+    check("cer: deletion + insertion", Cer.score("一二三四", "一三四五").second == 2, "")
     println(if (fails == 0) "all passed" else "$fails failed")
 }
 

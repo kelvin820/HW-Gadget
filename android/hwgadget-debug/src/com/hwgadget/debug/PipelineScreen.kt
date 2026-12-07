@@ -92,6 +92,11 @@ fun PipelineScreen() {
                 }
                 OutlinedTextField(c.asrPrompt, { set(c.copy(asrPrompt = it)) }, Modifier.fillMaxWidth(),
                     label = { Text("识别指示") }, minLines = 2, maxLines = 5)
+                Picker("气音提示", c.whisperMode, listOf("auto", "always", "off"), {
+                    when (it) { "auto" -> "自动（听出是气音才加）"; "always" -> "每次都加"; else -> "不加" }
+                }) { set(c.copy(whisperMode = it)) }
+                if (c.whisperMode != "off") OutlinedTextField(c.whisperHint, { set(c.copy(whisperHint = it)) },
+                    Modifier.fillMaxWidth(), label = { Text("气音时附加的指示") }, minLines = 2, maxLines = 5)
                 SwitchRow("识别前先经过处理链", c.asrProcessed, "处理链在「实验」页设定：${Hub.dsp.describe()}") {
                     set(c.copy(asrProcessed = it))
                 }

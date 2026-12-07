@@ -1,5 +1,6 @@
 package com.hwgadget.debug
 
+import kotlin.math.atan2
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -17,7 +18,7 @@ import kotlin.math.sqrt
  * the chain runs on it for playback and export, so each module can be switched and compared (A/B) on the same take.
  * Pure Kotlin (no Android), so it also runs on a PC against WAV files (tools/DspCli.kt).
  *
- * Order: high-pass -> noise suppression -> presence (high shelf) -> AGC -> limiter. Works on any rate (16/24 kHz),
+ * Order: high-pass -> noise suppression -> formant shift -> presence (high shelf) -> AGC -> limiter. Works on any rate (16/24 kHz),
  * in 10 ms hops; process() takes any block size and returns what's ready (the noise suppressor holds 30 ms, the
  * limiter 5 ms: Chain.delay).
  */
@@ -28,6 +29,19 @@ data class DspSettings(
     val ns: Boolean = false,
     /** The most it takes off a bin, dB. */
     val nsDb: Int = 12,
+    /**
+     * Formants moved down by shiftPct percent (a whisper's sit higher than voiced speech's, F1 most: the mismatch
+     * the ASR models trained on voiced speech see). The spectrum's envelope is compressed toward 0 Hz.
+     */
+    val shift: Boolean = false,
+    val shiftPct: Int = 10,
+    /**
+     * LPC re-voicing: a whisper's vocal-tract filter (LPC, every 10 ms) driven by a pulse train at voiceF0 instead of
+     * its breath noise, so vowels come out voiced (robotic, one flat pitch: the tones stay lost). Hiss-like sounds
+     * (s, sh, f) and pauses keep their own noise.
+     */
+    val voice: Boolean = false,
+    val voiceF0: Int = 140,
     /** A high shelf from 3 kHz: brings forward the consonants (and a whisper's) that carry the words. */
     val presence: Boolean = false,
     val presenceDb: Int = 6,
@@ -38,15 +52,17 @@ data class DspSettings(
     /** A look-ahead peak limiter at -1 dBFS: AGC and presence can't clip. */
     val limiter: Boolean = true,
 ) {
-    val anyOn get() = hpf || ns || presence || agc || limiter
+    val anyOn get() = hpf || ns || voice || shift || presence || agc || limiter
 
-    fun encode() = listOf(hpf.b, hpfHz, ns.b, nsDb, presence.b, presenceDb, agc.b, agcTargetDb, agcMaxDb, limiter.b)
-        .joinToString(",")
+    fun encode() = listOf(hpf.b, hpfHz, ns.b, nsDb, presence.b, presenceDb, agc.b, agcTargetDb, agcMaxDb, limiter.b,
+        shift.b, shiftPct, voice.b, voiceF0).joinToString(",")
 
     fun describe(): String {
         val on = ArrayList<String>()
         if (hpf) on.add("HPF $hpfHz Hz")
         if (ns) on.add("NS -$nsDb dB")
+        if (voice) on.add("voicing ${voiceF0} Hz")
+        if (shift) on.add("formants -$shiftPct%")
         if (presence) on.add("presence +$presenceDb dB")
         if (agc) on.add("AGC $agcTargetDb dBFS (max +$agcMaxDb)")
         if (limiter) on.add("limiter")
@@ -58,8 +74,12 @@ data class DspSettings(
 
         fun decode(s: String?): DspSettings {
             val v = s?.split(",")?.mapNotNull { it.trim().toIntOrNull() } ?: return DspSettings()
-            if (v.size != 10) return DspSettings()
-            return DspSettings(v[0] != 0, v[1], v[2] != 0, v[3], v[4] != 0, v[5], v[6] != 0, v[7], v[8], v[9] != 0)
+            if (v.size != 10 && v.size != 12 && v.size != 14) return DspSettings()
+            val d = DspSettings()
+            return DspSettings(hpf = v[0] != 0, hpfHz = v[1], ns = v[2] != 0, nsDb = v[3], presence = v[4] != 0,
+                presenceDb = v[5], agc = v[6] != 0, agcTargetDb = v[7], agcMaxDb = v[8], limiter = v[9] != 0,
+                shift = v.getOrNull(10)?.let { it != 0 } ?: d.shift, shiftPct = v.getOrNull(11) ?: d.shiftPct,
+                voice = v.getOrNull(12)?.let { it != 0 } ?: d.voice, voiceF0 = v.getOrNull(13) ?: d.voiceF0)
         }
     }
 }
@@ -71,12 +91,14 @@ class Dsp private constructor() {
         private val hop = rate / 100
         private val hpf = if (s.hpf) Biquad.highPass(rate, s.hpfHz.toDouble()) else null
         private val ns = if (s.ns) NoiseSuppressor(rate, hop, s.nsDb) else null
+        private val voicer = if (s.voice) Voicer(rate, hop, s.voiceF0.toDouble()) else null
+        private val fshift = if (s.shift) FormantShift(hop, 1.0 - s.shiftPct / 100.0) else null
         private val shelf = if (s.presence) Biquad.highShelf(rate, 3000.0, s.presenceDb.toDouble()) else null
         private val agc = if (s.agc) Agc(rate, hop, s.agcTargetDb.toDouble(), s.agcMaxDb.toDouble()) else null
         private val lim = if (s.limiter) Limiter(rate) else null
 
         /** Samples between a sample going in and coming out. */
-        val delay = (ns?.delay ?: 0) + (lim?.delay ?: 0)
+        val delay = (ns?.delay ?: 0) + (fshift?.delay ?: 0) + (lim?.delay ?: 0)
 
         private val inBuf = FloatArray(hop)
         private var inN = 0
@@ -101,6 +123,8 @@ class Dsp private constructor() {
             System.arraycopy(x, 0, y, 0, hop)
             hpf?.run(y)
             ns?.run(y)
+            voicer?.run(y)
+            fshift?.run(y)
             shelf?.run(y)
             agc?.run(y)
             lim?.run(y)
@@ -222,6 +246,187 @@ class Dsp private constructor() {
             for (i in 0 until hop) x[i] = ola[i].toFloat()
             System.arraycopy(ola, hop, ola, 0, win - hop)
             java.util.Arrays.fill(ola, win - hop, win, 0.0)
+        }
+    }
+
+    /**
+     * Formant shift by spectral warping: the same 40 ms sqrt-Hann frames as the noise suppressor; each output bin k
+     * takes the magnitude found at k / ratio in the input (ratio < 1: everything moves down), with the input's phase
+     * there. A whisper has no pitch to keep (it's noise shaped by the vocal tract), so moving the magnitude is the
+     * whole change; voiced parts come out rougher. The top (1 - ratio) of the band has nothing to take and goes quiet.
+     */
+    class FormantShift(private val hop: Int, private val ratio: Double) {
+        private val win = hop * 4
+        private val nfft = Integer.highestOneBit(win - 1) shl 1
+        private val bins = nfft / 2 + 1
+        private val w = DoubleArray(win) { sqrt(0.5 - 0.5 * cos(2 * PI * it / win)) }
+        private val frame = DoubleArray(win)
+        private val ola = DoubleArray(win)
+        private val re = DoubleArray(nfft)
+        private val im = DoubleArray(nfft)
+        private val mag = DoubleArray(bins)
+        private val ph = DoubleArray(bins)      // the input's phase, last frame
+        private val freq = DoubleArray(bins)    // each input bin's measured frequency
+        private val outPh = DoubleArray(bins)   // the output's running phase
+        val delay = win - hop
+
+        fun run(x: FloatArray) {
+            System.arraycopy(frame, hop, frame, 0, win - hop)
+            for (i in 0 until hop) frame[win - hop + i] = x[i].toDouble()
+            java.util.Arrays.fill(re, 0.0)
+            java.util.Arrays.fill(im, 0.0)
+            // The frame goes in centered on index 0 (zero phase), so bins that start and run in step add up at the
+            // frame's middle, where the window is high, not at its edges.
+            for (i in 0 until win) re[(i - win / 2 + nfft) % nfft] = frame[i] * w[i]
+            fft(re, im, false)
+            for (k in 0 until bins) {
+                mag[k] = sqrt(re[k] * re[k] + im[k] * im[k])
+                val p = atan2(im[k], re[k])
+                // The bin's true frequency (rad/sample) from its phase advance over the hop (phase vocoder).
+                val expect = 2 * PI * k * hop / nfft
+                var d = p - ph[k] - expect
+                d -= 2 * PI * Math.rint(d / (2 * PI))
+                freq[k] = (expect + d) / hop
+                ph[k] = p
+            }
+            for (k in 0 until bins) {
+                val src = k / ratio
+                val i0 = src.toInt()
+                val m = if (i0 + 1 < bins) {
+                    val f = src - i0
+                    mag[i0] * (1 - f) + mag[i0 + 1] * f
+                } else 0.0
+                // The output's phase runs at the moved frequency, so a steady part stays coherent frame to frame.
+                val j = min((src + 0.5).toInt(), bins - 1)
+                outPh[k] += hop * freq[j] * ratio
+                outPh[k] -= 2 * PI * Math.rint(outPh[k] / (2 * PI))
+                re[k] = m * cos(outPh[k])
+                im[k] = m * sin(outPh[k])
+                if (k in 1 until nfft / 2) {
+                    re[nfft - k] = re[k]
+                    im[nfft - k] = -im[k]
+                }
+            }
+            im[0] = 0.0
+            im[nfft / 2] = 0.0
+            fft(re, im, true)
+            for (i in 0 until win) ola[i] += re[(i - win / 2 + nfft) % nfft] * w[i] * 0.5
+            for (i in 0 until hop) x[i] = ola[i].toFloat()
+            System.arraycopy(ola, hop, ola, 0, win - hop)
+            java.util.Arrays.fill(ola, win - hop, win, 0.0)
+        }
+    }
+
+    /**
+     * LPC re-voicing of a whisper. Each 10 ms hop: LPC (order rate/1000 + 4) from the last 20 ms (Hann), the hop's
+     * residual through A(z) (the breath noise, its level kept), then the all-pole 1/A(z) driven by a mix of a pulse
+     * train (unit RMS) and that residual. How much pulse depends on how vowel-like the hop is (low-frequency
+     * weighted: r1/r0) and how far over the tracked noise floor it is, so s/sh/f and pauses stay noise.
+     * The filter's state runs on across hops; no delay.
+     */
+    class Voicer(private val rate: Int, private val hop: Int, private val f0: Double) {
+        private val order = rate / 1000 + 4
+        private val win = 2 * hop
+        private val w = DoubleArray(win) { 0.5 - 0.5 * cos(2 * PI * (it + 0.5) / win) }
+        private val hist = DoubleArray(win)             // the last 20 ms of input
+        private val a = DoubleArray(order + 1)           // A(z) = 1 + a1 z^-1 + ...
+        private val xMem = DoubleArray(order)            // past inputs, for the residual
+        private val yMem = DoubleArray(order)            // past outputs, for 1/A(z)
+        private val r = DoubleArray(order + 1)
+        private val tmp = DoubleArray(order + 1)
+        private val res = DoubleArray(hop)
+        private var phase = 0.0                          // samples into the current pitch period
+        private var period = rate / f0
+        private var floorDb = Double.NaN
+        private var vib = 0.0
+        private val rnd = java.util.Random(1)
+
+        /** How voiced the last hop came out, 0..1 (for tests). */
+        var lastMix = 0.0
+            private set
+
+        fun run(x: FloatArray) {
+            System.arraycopy(hist, hop, hist, 0, win - hop)
+            for (i in 0 until hop) hist[win - hop + i] = x[i].toDouble()
+            // Autocorrelation of the windowed 20 ms, a little lag window and white-noise floor for stability.
+            for (k in 0..order) {
+                var acc = 0.0
+                for (i in k until win) acc += hist[i] * w[i] * hist[i - k] * w[i - k]
+                r[k] = acc * exp(-0.5 * (2 * PI * 60.0 * k / rate).let { it * it })
+            }
+            r[0] *= 1.0001
+            val energy = r[0]
+            if (energy < 1e-3) {   // digital silence: pass through, keep the state quiet
+                lastMix = 0.0
+                for (i in 0 until hop) push(x[i].toDouble(), x[i].toDouble())
+                return
+            }
+            levinson()
+            // The residual (breath noise), sample by sample with the running input history.
+            var re = 0.0
+            for (i in 0 until hop) {
+                val xi = x[i].toDouble()
+                var e = xi
+                for (k in 1..order) e += a[k] * xMem[k - 1]
+                res[i] = e
+                re += e * e
+                shiftIn(xMem, xi)
+            }
+            val gain = sqrt(re / hop)
+            // How vowel-like (energy low in the band) and how far over the floor.
+            val r1 = r[1] / r[0]
+            val db = 10 * log10(energy / win + 1e-9)
+            floorDb = if (floorDb.isNaN()) db else if (db < floorDb) floorDb + 0.5 * (db - floorDb)
+                else floorDb + 0.002 * (db - floorDb)
+            val vowel = ((r1 - 0.3) / 0.4).coerceIn(0.0, 1.0)
+            val speech = ((db - floorDb - 6) / 6).coerceIn(0.0, 1.0)
+            val mix = vowel * speech
+            lastMix = mix
+            val pm = sqrt(mix)
+            val nm = sqrt(1 - 0.95 * mix)   // a little breath stays even on vowels
+            for (i in 0 until hop) {
+                // Pulse train with a slow wobble (+-2%) so it doesn't sound like a pure buzz.
+                var pulse = 0.0
+                phase += 1.0
+                if (phase >= period) {
+                    phase -= period
+                    vib += 0.07
+                    period = rate / (f0 * (1 + 0.02 * sin(vib) + 0.005 * rnd.nextGaussian()))
+                    pulse = sqrt(period)   // unit RMS over a period
+                }
+                val ex = pm * pulse * gain + nm * res[i]
+                var y = ex
+                for (k in 1..order) y -= a[k] * yMem[k - 1]
+                shiftIn(yMem, y)
+                x[i] = y.toFloat()
+            }
+        }
+
+        private fun push(xi: Double, yi: Double) {
+            shiftIn(xMem, xi)
+            shiftIn(yMem, yi)
+        }
+
+        private fun shiftIn(m: DoubleArray, v: Double) {
+            System.arraycopy(m, 0, m, 1, m.size - 1)
+            m[0] = v
+        }
+
+        /** Levinson-Durbin on r[] into a[] (a[0] = 1). */
+        private fun levinson() {
+            java.util.Arrays.fill(a, 0.0)
+            a[0] = 1.0
+            var err = r[0]
+            for (i in 1..order) {
+                var acc = r[i]
+                for (j in 1 until i) acc += a[j] * r[i - j]
+                val k = -acc / err
+                for (j in 0..i) tmp[j] = a[j]
+                for (j in 1 until i) a[j] = tmp[j] + k * tmp[i - j]
+                a[i] = k
+                err *= (1 - k * k)
+                if (err <= 0) break
+            }
         }
     }
 
@@ -364,6 +569,61 @@ class Dsp private constructor() {
                     (20 * ln(m + 1e-9) / ln(10.0)).toFloat()
                 }
             }
+        }
+
+        /**
+         * Is it a whisper? The share of speech frames (40 ms, over the noise floor by 10 dB) with a pitch: normalized
+         * autocorrelation over 0.5 at a lag of 70-400 Hz. Voiced speech gives ~0.5 and up, a whisper under ~0.15.
+         * Returns the share and how many speech frames it saw (few = no verdict).
+         */
+        fun voicedShare(pcm: ShortArray, inRate: Int): Pair<Double, Int> {
+            // Low-passed (two poles at 1 kHz: the pitch harmonics dominate) and taken down to ~8 kHz, frames every
+            // 20 ms: a 10 s take costs a few ms.
+            val dec = (inRate / 8000).coerceAtLeast(1)
+            val rate = inRate / dec
+            val c = 1 - exp(-2 * PI * 1000.0 / inRate)
+            var z1 = 0.0
+            var z2 = 0.0
+            val x = DoubleArray(pcm.size / dec)
+            for (i in pcm.indices) {
+                z1 += c * (pcm[i] - z1)
+                z2 += c * (z1 - z2)
+                if (i % dec == 0 && i / dec < x.size) x[i / dec] = z2
+            }
+            val n = rate / 25
+            val hop = rate / 50
+            val minLag = rate / 400
+            val maxLag = rate / 70
+            val dbs = ArrayList<Double>()
+            val starts = ArrayList<Int>()
+            var st = 0
+            while (st + n + maxLag <= x.size) {
+                var e = 0.0
+                for (i in st until st + n) e += x[i] * x[i]
+                dbs.add(10 * log10(e / n + 1e-9))
+                starts.add(st)
+                st += hop
+            }
+            if (dbs.isEmpty()) return 0.0 to 0
+            val floor = dbs.sorted()[dbs.size / 10]
+            var speech = 0
+            var voiced = 0
+            for (f in dbs.indices) {
+                if (dbs[f] < floor + 10) continue
+                speech++
+                val s0 = starts[f]
+                var best = 0.0
+                for (lag in minLag..maxLag) {
+                    var xy = 0.0; var xx = 0.0; var yy = 0.0
+                    for (i in s0 until s0 + n) {
+                        xy += x[i] * x[i + lag]; xx += x[i] * x[i]; yy += x[i + lag] * x[i + lag]
+                    }
+                    val v = xy / sqrt(xx * yy + 1e-9)
+                    if (v > best) best = v
+                }
+                if (best > 0.5) voiced++
+            }
+            return (if (speech == 0) 0.0 else voiced.toDouble() / speech) to speech
         }
 
         /** Energy share above hz (0..1) and the level of each band, for a quick "are the highs there" readout. */
