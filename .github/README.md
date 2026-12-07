@@ -288,8 +288,42 @@ adb install -r build/outputs/apk/debug/HWGadgetDebug-debug.apk
      - 有線耳機或盒子端監聽：延遲最低，也最簡單。
      - 加一顆有傳統藍牙的晶片（初代 ESP32 或藍牙音訊模組），讓它當 A2DP 音源。但 A2DP 本身就有 150–300 ms 以上的延遲。
      - 換成支援 LE Audio 的藍牙晶片，同時用 LE Audio 耳機。延遲可以壓低，但兩端都要換。Espressif 新晶片的 LE Audio 支援程度要先查最新資料。
-6. 離線方案：用 AISHELL6-Whisper 微調 SenseVoice-Small 或 Whisper-small，放到手機上跑（需要 GPU 機器做微調）。
-7. （可選）在盒子的設定 UI 加映像切換，不必再靠序列埠。
+6. **在盒子上做監聽和降噪（外接 USB 音訊 dongle）**：讓監聽不再經過手機。ASR 和 LLM 仍然走 BLE 給手機，之後再考慮讓盒子開 Wi-Fi 直接上網。
+   - **架構**：麥克風 24 kHz 分成兩路。
+     - 監聽：降噪、AGC、限幅 → 重取樣到 48 kHz → USB 音效卡（UAC）→ dongle → 耳機。
+     - 送手機：原始或輕處理 → LC3 → BLE → 手機（跟現在一樣）。一般降噪會把氣音壓掉，所以兩路要分開。
+   - **dongle 怎麼選**：
+     - 插電腦會被認成「USB 音效卡」的 dongle 才能用。盒子只送 PCM，無線部分由 dongle 自己處理。
+     - 首選 2.4G 低延遲耳機附的 dongle，延遲約 20–40 ms，但只能配它自己那副耳機。
+     - 藍牙發射 dongle 也可以，但延遲看耳機的 codec，要有 aptX LL 或 LE Audio 才低。
+     - **華為星閃耳機目前做不到**：沒有第三方的星閃音訊 dongle，星閃音訊只支援華為手機和鴻蒙電腦。
+   - **USB 主機驅動**：
+     - UAC 1.0 用 Espressif 的 `usb_stream`，最高 48 kHz 16 bit 雙聲道。
+     - UAC 2.0 用 `usb_host_uac2`。
+   - **1.75C 電路圖查過的結果**：
+     - USB-C 的 D+/D- 接到 GPIO19/20（原生 USB），可以切成主機模式。
+     - 板子沒辦法給 dongle 供電：CC1、CC2 各接 5.1 kΩ 到地，只能當被供電端；VBUS 只接到 AXP2101 的充電輸入，沒有往外輸出 5 V 的升壓。
+     - 原型做法：用支援 **PD 充電直通**的 USB-C hub，同時給盒子充電、給 dongle 供電。
+     - 正式版做法：加 3.7 V 升 5 V 的升壓和限流電路，另外接一個 USB 母座。
+   - **代價**：切成 USB 主機後，就不能再用 USB 燒錄或看 log（原生 USB 和 USB-Serial-JTAG 共用同一個 PHY）。
+     - 要在背面測試點 TP5/TP6（U0RXD/U0TXD）和 GND 焊線，接 3.3 V 的 USB 轉 UART 模組。
+     - 燒錄改走 UART0 加 BOOT 鍵。
+     - `>bootmode` 這些序列埠指令也要改成 UART0 也能用。
+   - **降噪**：
+     - 先把 App 的處理鏈（高通、頻譜降噪、AGC、限幅）移植成 C，用 esp-dsp 做 FFT，維持 24 kHz。
+     - 之後再和 ESP-SR AFE 比較（只支援 16 kHz）。
+     - ES7210 的 MIC3 接的是喇叭輸出的回授訊號，用盒子喇叭時可以拿來做回音消除。
+   - **控制**：沿用 `box.<module> <value>` 文字指令，在 App 的「设备」頁開關監聽和降噪、調音量。
+   - **延遲目標**：盒子端 10–20 ms，加 2.4G dongle 後總延遲在 50 ms 以下。現在經手機和 A2DP 約 612 ms。
+   - **要準備的東西**：PD 充電直通 USB-C hub、附 USB dongle 的 2.4G 低延遲耳機、USB 轉 UART 模組。
+   - **步驟**：
+     1. 讓 dongle 能被認到、能播測試音。
+     2. 監聽原始聲音，在盒子上量延遲。
+     3. 加上移植過來的降噪。
+     4. 在盒子的螢幕和 App 加上開關。
+   - **一起查**：MIC3 是回授訊號這件事，可能和第 4 項「兩顆麥克風電平一樣」有關，要確認 ES7210 的通道對應。
+7. 離線方案：用 AISHELL6-Whisper 微調 SenseVoice-Small 或 Whisper-small，放到手機上跑（需要 GPU 機器做微調）。
+8. （可選）在盒子的設定 UI 加映像切換，不必再靠序列埠。
 
 ---
 
