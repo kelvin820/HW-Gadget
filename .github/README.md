@@ -277,7 +277,17 @@ adb install -r build/outputs/apk/debug/HWGadgetDebug-debug.apk
 2. 加**豆包／Seed-ASR** 服務（使用者註冊後在 App 輸入 key）。之後可能再加 DeepSeek、SenseVoice。
 3. 有效的 DSP 再移植到盒子上；氣音偵測可以放在盒子端。
 4. **麥克風選擇**的電平問題：不管遮住哪一顆，兩個 slot 都一樣大聲。可能是 ES7210 兩路其實接到同一顆麥克風，也可能是測的時候沒遮對位置。目前暫停。
-5. 耳機延遲：低延遲模式、換 codec、有線耳機，或改在盒子端監聽。
+5. **耳機延遲，以及盒子能不能直接連耳機**：
+   - **為什麼現在要經過手機**：ESP32-S3 的藍牙只有 BLE 5.0，硬體上沒有傳統藍牙（BR/EDR）。
+     - 一般藍牙耳機播音樂用 **A2DP**、通話用 **HFP**，兩者都是傳統藍牙，所以盒子做不到。Espressif 只有初代 ESP32 有傳統藍牙。
+     - 用 BLE 傳聲音的標準是 **LE Audio**（LC3 加 isochronous 通道 CIS/BIS），需要 BLE 5.2 以上，耳機也要支援。S3 的控制器沒有 isochronous 通道，ESP-IDF 在 S3 上也沒有 LE Audio。
+     - 盒子送到手機的 LC3 走的是一般 BLE 資料通道（musegadgets 私有協定），由 App 解碼，耳機不認得這個協定。
+   - **現在的路線**：盒子 → BLE → 手機解碼 → A2DP → 耳機。盒子加 BLE 約 40 ms；A2DP 耳機約 575 ms，是延遲的大頭。
+   - **可以改善的方向**：
+     - 手機端：開耳機的低延遲模式，或換 codec。
+     - 有線耳機或盒子端監聽：延遲最低，也最簡單。
+     - 加一顆有傳統藍牙的晶片（初代 ESP32 或藍牙音訊模組），讓它當 A2DP 音源。但 A2DP 本身就有 150–300 ms 以上的延遲。
+     - 換成支援 LE Audio 的藍牙晶片，同時用 LE Audio 耳機。延遲可以壓低，但兩端都要換。Espressif 新晶片的 LE Audio 支援程度要先查最新資料。
 6. 離線方案：用 AISHELL6-Whisper 微調 SenseVoice-Small 或 Whisper-small，放到手機上跑（需要 GPU 機器做微調）。
 7. （可選）在盒子的設定 UI 加映像切換，不必再靠序列埠。
 
