@@ -9,7 +9,9 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
@@ -20,6 +22,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import java.util.ArrayDeque
 
 /**
@@ -66,6 +72,20 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
     var deviceName = prefs.getString("dev_name", "") ?: ""
         private set
     private var deviceAddr = prefs.getString("dev_addr", null)
+        set(v) {
+            field = v
+            currentAddr = v
+        }
+
+    /** The boards this phone has used (nicknames, models), and the one it's on now: Compose state for the picker. */
+    val boards = Boards(ctx)
+    var currentAddr by mutableStateOf(deviceAddr)
+        private set
+    /** Boards in debug mode seen by the last picker scan: address -> RSSI. */
+    val nearby = mutableStateMapOf<String, Int>()
+    var discovering by mutableStateOf(false)
+        private set
+    private val found = HashMap<String, BluetoothDevice>()
 
     /** LC3 bitrate for push-to-talk turns (capture_bitrate_kbps), sent at every connect. */
     var bitrateKbps = 32
@@ -109,6 +129,82 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
         if (addr != null) waitFor(remote(addr)) else scan()
     }
 
+    /** The picker's scan: lists the boards in debug mode nearby for 12 s, connecting to none of them. */
+    fun startDiscovery() {
+        val scanner = adapter?.bluetoothLeScanner ?: return
+        if (discovering || adapter?.isEnabled != true) return
+        nearby.clear()
+        discovering = true
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        scanner.startScan(null, settings, discoverCb)
+        main.postDelayed({ stopDiscovery() }, 12000)
+    }
+
+    fun stopDiscovery() {
+        if (!discovering) return
+        discovering = false
+        adapter?.bluetoothLeScanner?.stopScan(discoverCb)
+    }
+
+    private val discoverCb = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val name = result.scanRecord?.deviceName ?: result.device.name ?: return
+            val hasService = result.scanRecord?.serviceUuids?.contains(ParcelUuid(Mg.SERVICE)) == true
+            if (!name.startsWith(Mg.DEBUG_NAME_PREFIX) && !hasService) return
+            val addr = result.device.address
+            found[addr] = result.device
+            nearby[addr] = result.rssi
+            if (boards.get(addr)?.name != name) boards.remember(addr, name)
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            discovering = false
+            log("picker scan failed ($errorCode)")
+        }
+    }
+
+    /** Use this board from now on: drop the current one and connect (or wait for it, if it isn't advertising). */
+    fun select(addr: String) {
+        stopDiscovery()
+        stopScan()
+        gatt?.let {
+            it.disconnect()
+            it.close()
+        }
+        reset()
+        val b = boards.get(addr)
+        deviceAddr = addr
+        deviceName = b?.name ?: ""
+        prefs.edit().putString("dev_name", deviceName).putString("dev_addr", addr).apply()
+        wanted = true
+        if (adapter == null || !adapter.isEnabled) {
+            state("Bluetooth is off", false)
+            return
+        }
+        val dev = found[addr]
+        if (dev != null) {
+            prepare()
+            state("Connecting to ${b?.label ?: addr}…", false)
+            gatt = dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+        } else {
+            waitFor(remote(addr))
+        }
+    }
+
+    /** Drop a board from the list; if it's the current one, disconnect from it too. */
+    fun forget(addr: String) {
+        if (addr == deviceAddr) {
+            disconnect()
+            deviceAddr = null
+            prefs.edit().remove("dev_addr").apply()
+        }
+        nearby.remove(addr)
+        boards.forget(addr)
+    }
+
+    /** Restart the connected board into its Muse image (box.boot muse); the link drops with it. */
+    fun bootToMuse(): Boolean = ready && console("box.boot muse")
+
     /** Forget the remembered board and scan for one again. */
     fun rescan() {
         disconnect()
@@ -132,11 +228,75 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
         if (Build.VERSION.SDK_INT >= 34) adapter.getRemoteLeDevice(addr, BluetoothDevice.ADDRESS_TYPE_RANDOM)
         else adapter.getRemoteDevice(addr)
 
-    /** autoConnect: Android connects as soon as the board advertises, with no timeout. */
+    /**
+     * autoConnect: Android connects as soon as the board advertises, with no timeout. Before Android 14 a
+     * device made from an address alone is a public one, and the debug image advertises from a random address:
+     * there the wait is a filtered scan (by name, which survives screen-off) that connects with the scanned
+     * device, which carries the right address type.
+     */
     private fun waitFor(dev: BluetoothDevice) {
         prepare()
         state("Waiting for ${deviceName.ifEmpty { dev.address }} (press the talk button to wake it)…", false)
-        gatt = dev.connectGatt(ctx, true, gattCb, BluetoothDevice.TRANSPORT_LE)
+        if (Build.VERSION.SDK_INT >= 34) {
+            gatt = dev.connectGatt(ctx, true, gattCb, BluetoothDevice.TRANSPORT_LE)
+            return
+        }
+        val scanner = adapter?.bluetoothLeScanner ?: return
+        val f = ScanFilter.Builder()
+        if (deviceName.isNotEmpty()) f.setDeviceName(deviceName) else f.setDeviceAddress(dev.address)
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
+        waitTarget = dev.address
+        waitScanning = true
+        try {
+            scanner.startScan(listOf(f.build()), settings, waitCb)
+        } catch (e: Exception) {
+            waitScanning = false
+            log("wait scan failed: ${e.message}")
+        }
+    }
+
+    private var waitTarget: String? = null
+    private var waitScanning = false
+
+    private fun stopWaitScan() {
+        if (waitScanning) {
+            waitScanning = false
+            try { adapter?.bluetoothLeScanner?.stopScan(waitCb) } catch (_: Exception) {}
+        }
+    }
+
+    private val waitCb = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            if (!waitScanning) return
+            val name = result.scanRecord?.deviceName ?: result.device.name
+            // The name is the board's (DBG-<tail of its MAC>); the address may have changed (a new random one).
+            if (result.device.address != waitTarget && (deviceName.isEmpty() || name != deviceName)) return
+            stopWaitScan()
+            if (result.device.address != waitTarget) {
+                log("${name ?: "board"} now advertises from ${result.device.address}")
+                val old = waitTarget
+                deviceAddr = result.device.address
+                prefs.edit().putString("dev_addr", deviceAddr).apply()
+                if (old != null) boards.forget(old)
+                boards.remember(result.device.address, name ?: deviceName)
+            }
+            state("Connecting to ${name ?: result.device.address} (RSSI ${result.rssi})…", false)
+            gatt = result.device.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            waitScanning = false
+            log("wait scan failed ($errorCode)")
+        }
+    }
+
+    /** A debug board on its public address: the box's SAFE fallback, where it refuses the Muse GATT's writes. */
+    private fun warnIfPublic(addr: String) {
+        val top = addr.take(2).toIntOrNull(16) ?: return
+        if (top and 0xC0 != 0xC0) {
+            log("WARNING: $addr is not a random address: the box fell back to its public address, where it " +
+                "ignores control writes (setup never finishes). Restart the box.")
+        }
     }
 
     private fun scan() {
@@ -174,6 +334,7 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
     }
 
     private fun stopScan() {
+        stopWaitScan()
         if (scanning) {
             scanning = false
             adapter?.bluetoothLeScanner?.stopScan(scanCb)
@@ -190,6 +351,7 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
             deviceName = name
             deviceAddr = result.device.address
             prefs.edit().putString("dev_name", name).putString("dev_addr", deviceAddr).apply()
+            boards.remember(result.device.address, name)
             state("Connecting to $name (RSSI ${result.rssi})…", false)
             gatt = result.device.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
         }
@@ -222,13 +384,33 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
 
     private fun opDone() = runNext()
 
+    // Android 12 (API 31/32, e.g. HarmonyOS 4) has only the old value-on-the-object GATT calls; 13+ has the
+    // value-passing ones. Both write paths report whether the write was queued.
+    @Suppress("DEPRECATION")
+    private fun writeChar(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray, type: Int): Boolean =
+        if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, v, type) == BluetoothStatusCodes.SUCCESS
+        else {
+            c.writeType = type
+            c.value = v
+            g.writeCharacteristic(c)
+        }
+
+    @Suppress("DEPRECATION")
+    private fun writeDesc(g: BluetoothGatt, d: BluetoothGattDescriptor, v: ByteArray): Boolean =
+        if (Build.VERSION.SDK_INT >= 33) g.writeDescriptor(d, v) == BluetoothStatusCodes.SUCCESS
+        else {
+            d.value = v
+            g.writeDescriptor(d)
+        }
+
     /** A Control write (write without response). */
     fun send(vararg bytes: Int) {
         val c = control ?: return
         val v = ByteArray(bytes.size) { bytes[it].toByte() }
         enqueue {
             val g = gatt
-            if (g == null || g.writeCharacteristic(c, v, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) != 0) {
+            if (g == null || !writeChar(g, c, v, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) {
+                log("control write ${v.firstOrNull()?.toInt()?.and(0xff)} not queued")
                 opDone()
             }
         }
@@ -242,7 +424,7 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
         val v = line.toByteArray()
         enqueue {
             val g = gatt
-            if (g == null || g.writeCharacteristic(c, v, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) != 0) opDone()
+            if (g == null || !writeChar(g, c, v, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)) opDone()
         }
         if (!quiet) log("-> $line")
         return true
@@ -269,6 +451,7 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
                 main.post {
                     connected = true
                     state("Connected, setting up…", true)
+                    warnIfPublic(g.device.address)
                 }
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 g.requestMtu(Mg.MTU)
@@ -307,17 +490,49 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
                 enqueue {
                     g.setCharacteristicNotification(c, true)
                     val d = c.getDescriptor(Mg.CCCD)
-                    if (d == null || g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) != 0) {
+                    if (d == null || !writeDesc(g, d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
                         opDone()
                     }
                 }
             }
+            g.getService(Mg.DIS)?.getCharacteristic(Mg.DIS_MODEL)?.let { c ->
+                enqueue { if (!g.readCharacteristic(c)) opDone() }
+            }
             send(Mg.CMD_REQUEST_STATUS)
         }
 
-        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) = opDone()
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+            if (c.uuid == Mg.DIS_MODEL && status == BluetoothGatt.GATT_SUCCESS) {
+                val model = value.decodeToString().trim()
+                val addr = g.device.address
+                main.post { boards.remember(addr, model = model) }
+            }
+            opDone()
+        }
 
-        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = opDone()
+        // Android 12 calls only these two (the value is on the characteristic); 13+ calls the overloads above
+        // and below instead, whose default bodies would forward here, but they're overridden.
+        @Deprecated("API 31/32 path")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+            if (Build.VERSION.SDK_INT < 33) onCharacteristicRead(g, c, c.value ?: ByteArray(0), status)
+        }
+
+        @Deprecated("API 31/32 path")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+            if (Build.VERSION.SDK_INT < 33) onCharacteristicChanged(g, c, c.value?.copyOf() ?: return)
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+            if (!ready) log("notify on ${Mg.charName(d.characteristic.uuid)}: status $status")
+            opDone()
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS || !ready) log("write ${Mg.charName(c.uuid)}: status $status")
+            opDone()
+        }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
             if (c.uuid == Mg.DATA) {
@@ -340,6 +555,7 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
                 return
             }
             if (value.isEmpty()) return
+            if (!ready) log("<- control " + value.take(4).joinToString(" ") { "%02x".format(it) } + " (${value.size} B)")
             main.post { onControl(value) }
         }
     }

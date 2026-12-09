@@ -68,8 +68,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun askPermissions() {
-        val need = arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.RECORD_AUDIO)
+        // POST_NOTIFICATIONS is a runtime permission from Android 13; on 12 it reads as never granted.
+        val need = listOfNotNull(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT,
+            if (android.os.Build.VERSION.SDK_INT >= 33) Manifest.permission.POST_NOTIFICATIONS else null,
+            Manifest.permission.RECORD_AUDIO)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1)
         else if (!Hub.ble.isWanted) GadgetService.start(this)

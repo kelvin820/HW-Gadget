@@ -12,6 +12,9 @@ object Mg {
     val NUS_RX: UUID = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
     val NUS_TX: UUID = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
     val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+    /** Device Information: the model number ("Waveshare ESP32-S3-Touch-AMOLED-1.43C"). */
+    val DIS: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
+    val DIS_MODEL: UUID = UUID.fromString("00002a24-0000-1000-8000-00805f9b34fb")
 
     /** The BLE debug image advertises as DBG-<tail> (esp32/main/ble_server.c). */
     const val DEBUG_NAME_PREFIX = "DBG-"
@@ -57,6 +60,15 @@ object Mg {
 
     const val LC3_DEFAULT_FRAME_US = 10000
     const val LC3_DEFAULT_FRAME_BYTES = 40
+
+    fun charName(u: UUID) = when (u) {
+        CONTROL -> "control"
+        DATA -> "data"
+        NUS_RX -> "console rx"
+        NUS_TX -> "console tx"
+        DIS_MODEL -> "model"
+        else -> u.toString().take(8)
+    }
 
     fun typeName(t: Int) = when (t) {
         TYPE_SBC -> "SBC"

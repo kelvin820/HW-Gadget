@@ -47,19 +47,8 @@ fun DeviceScreen() {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
         Text("设备", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 12.dp))
 
-        Section("连接") {
-            Text(UiState.stateText, style = MaterialTheme.typography.bodyLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button({
-                    if (ble.isWanted) GadgetService.stop(ctx) else GadgetService.start(ctx)
-                    wanted = !wanted
-                }) { Text(if (wanted) "断开" else "连接") }
-                OutlinedButton({
-                    GadgetService.start(ctx)
-                    ble.rescan()
-                    wanted = true
-                }) { Text("重新扫描") }
-            }
+        Section("板子") {
+            BoardPicker(wanted) { wanted = it }
             if (UiState.formatInfo.isNotEmpty()) Text(UiState.formatInfo, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
