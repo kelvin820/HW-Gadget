@@ -65,7 +65,7 @@ object Talk {
     private val worker = Executors.newSingleThreadExecutor()
     /** Streaming: each sentence's TTS, in order, while the model writes the next. */
     private val ttsExec = Executors.newSingleThreadExecutor()
-    @Volatile private var session: StreamPlayer? = null
+    @Volatile private var session: ReplyOut? = null
     private lateinit var file: File
     private lateinit var ttsDir: File
     private lateinit var player: Player
@@ -129,7 +129,7 @@ object Talk {
     private var live: LiveSession? = null
     /** The turn the Live answer belongs to: the latest press. Main thread. */
     private var liveTurn: Turn? = null
-    private var liveSp: StreamPlayer? = null
+    private var liveSp: ReplyOut? = null
     private val livePieces = ArrayList<ShortArray>()
     private var liveRate = 24000
     private var liveEndNs = 0L
@@ -169,9 +169,8 @@ object Talk {
                 var sp = liveSp
                 if (sp == null || sp.stopped) {
                     if (sp?.stopped == true) return@post   // talked over: the rest of this answer is dropped
-                    val device = player.outputs().firstOrNull { it.label == Ai.config.output }?.device
                     val endNs = liveEndNs
-                    sp = StreamPlayer(device) {
+                    sp = replyOut(Ai.config.output) {
                         val ms = (System.nanoTime() - endNs) / 1_000_000
                         main.post { if (t.firstAudioMs == 0L) t.firstAudioMs = ms }
                     }
@@ -384,8 +383,7 @@ object Talk {
      */
     private fun streamReply(t: Turn, c: AiConfig, history: List<ChatMsg>, since: () -> Long) {
         session?.stop()
-        val device = player.outputs().firstOrNull { it.label == c.output }?.device
-        val sp = if (c.ttsOn) StreamPlayer(device) { val ms = since(); main.post { t.firstAudioMs = ms } } else null
+        val sp = if (c.ttsOn) replyOut(c.output) { val ms = since(); main.post { t.firstAudioMs = ms } } else null
         session = sp
         val tts = if (c.ttsOn) Ai.tts(c) else null
         val pieces = ArrayList<ShortArray>()
@@ -481,7 +479,32 @@ object Talk {
         return q.take().getOrThrow()
     }
 
+    /**
+     * A reply's output: the box's speaker when that's the chosen output and the box can take a stream, else a
+     * phone output (the chosen one, or the system's).
+     */
+    private fun replyOut(label: String?, onFirst: () -> Unit): ReplyOut {
+        if (label == BoxSpeaker.LABEL) {
+            val ble = Hub.ble
+            if (ble.isReady && Mg.CMD_STREAM_AUDIO in ble.features) return BoxSpeaker(ble, onFirst) { line -> main.post { Hub.log(line) } }
+            val why = if (!ble.isReady) "box speaker: no box connected, playing on the phone"
+                else "box speaker: this box lists no stream_audio, playing on the phone"
+            main.post { Hub.log(why) }
+        }
+        val device = player.outputs().firstOrNull { it.label == label }?.device
+        return StreamPlayer(device, onFirst)
+    }
+
     fun play(pcm: ShortArray, rate: Int, outputLabel: String?) {
+        if (outputLabel == BoxSpeaker.LABEL) {
+            player.stop()
+            session?.stop()
+            val b = replyOut(outputLabel) {}
+            session = b
+            b.push(pcm, rate)
+            b.finish()
+            return
+        }
         val out = player.outputs().firstOrNull { it.label == outputLabel }
         player.play(pcm, rate, out?.device)
     }
@@ -498,7 +521,8 @@ object Talk {
         player.stop()
     }
 
-    fun outputs() = player.outputs()
+    /** Reply outputs: the phone's, then the connected box's speaker. */
+    fun outputs() = player.outputs() + Player.Output(BoxSpeaker.LABEL, null)
 
     fun clear() {
         stopPlayback()

@@ -18,6 +18,8 @@ import java.util.Locale
  * activity gone; the activity only watches it (ui). Main thread, except onData.
  */
 object Hub : GadgetBle.Listener {
+    /** How much of a box take's end trimClick drops: the click sits ~0.21-0.23 s before the end, plus margin. */
+    private const val TRIM_MS = 260
 
     interface Ui {
         fun onState(text: String, connected: Boolean)
@@ -80,6 +82,14 @@ object Hub : GadgetBle.Listener {
         log("box: ${line.substringAfter(": ", line).take(120)}")
     }
 
+    /** The box's AFE (box.afe off | ns | on), or "default" to leave the box's own choice. Sent at every connect. */
+    var boxAfe = "default"
+        set(v) {
+            field = v
+            prefs.edit().putString("box_afe", v).apply()
+            if (ble.isReady && v != "default") ble.console("box.afe $v")
+        }
+
     var boxMic = "both"
         set(v) {
             field = v
@@ -91,6 +101,18 @@ object Hub : GadgetBle.Listener {
             field = v
             prefs.edit().putBoolean("mon_dsp", v).apply()
         }
+
+    /**
+     * Cut the box's button click: the box records its own button release, ~0.22 s before a take ends (it sends a
+     * little audio after the release). On, the last TRIM_MS of each box take is dropped, from the saved take and from
+     * what Live streams (held back that long). In a whisper test the click alone cost the ASR ~7 points of CER.
+     */
+    var trimClick by mutableStateOf(true); private set
+
+    fun chooseTrimClick(v: Boolean) {
+        trimClick = v
+        prefs.edit().putBoolean("trim_click", v).apply()
+    }
 
     /** The chat's hold-to-talk mic: "phone" (the phone's own), "headset" (a Bluetooth headset's) or "wired" (a wired headset's; PhoneMic). */
     var talkMic by mutableStateOf("phone")
@@ -173,6 +195,8 @@ object Hub : GadgetBle.Listener {
         dsp = DspSettings.decode(prefs.getString("dsp", null))
         monitorDsp = prefs.getBoolean("mon_dsp", false)
         boxMic = prefs.getString("box_mic", "both") ?: "both"
+        boxAfe = prefs.getString("box_afe", "default") ?: "default"
+        trimClick = prefs.getBoolean("trim_click", true)
         talkMic = prefs.getString("talk_mic", "phone") ?: "phone"
         headsetLink = prefs.getString("headset_link", "auto") ?: "auto"
         phoneMicGainDb = prefs.getInt("phone_mic_gain", 0)
@@ -202,10 +226,27 @@ object Hub : GadgetBle.Listener {
         }
     }
 
-    private fun save(prefix: String, c: Capture, wall: Double, offline: Boolean): Recording? =
-        saveRecording(prefix, c.samples(), c.fmt.rate,
-            c.fmt.toString() + if (offline) "" else " · mic ${if (boxMic == "both") "avg" else boxMic}",
-            wall, c.frames, c.peakDb, offline)
+    private fun save(prefix: String, c: Capture, wall: Double, offline: Boolean): Recording? {
+        val trim = trimClick
+        val pcm = if (trim) trimTail(c.samples(), c.fmt.rate) else c.samples()
+        return saveRecording(prefix, pcm, c.fmt.rate,
+            c.fmt.toString() + (if (offline) "" else " · mic ${if (boxMic == "both") "avg" else boxMic}") +
+                if (trim) " · click cut" else "",
+            wall, c.frames, if (trim) Capture.peakDbOf(pcm) else c.peakDb, offline)
+    }
+
+    /** The take without its last TRIM_MS (the button's click), faded out over the last 10 ms left. */
+    private fun trimTail(pcm: ShortArray, rate: Int): ShortArray {
+        val keep = pcm.size - rate * TRIM_MS / 1000
+        if (keep <= rate / 10) return pcm   // too short to be speech plus a click: leave it
+        val out = pcm.copyOf(keep)
+        val fade = minOf(rate / 100, keep)
+        for (i in 0 until fade) {
+            val k = keep - fade + i
+            out[k] = (out[k] * (fade - i).toFloat() / fade).toInt().toShort()
+        }
+        return out
+    }
 
     /** A take from any source (the box, the phone's mic) into the recordings. */
     fun saveRecording(prefix: String, pcm: ShortArray, rate: Int, format: String, wall: Double, frames: Int,
@@ -266,9 +307,13 @@ object Hub : GadgetBle.Listener {
                 val chain = if (monitorDsp && dsp.anyOn) Dsp.Chain(fmt.rate, dsp) else null
                 // Live mode: the take also goes to the model as it's spoken.
                 val live = Talk.liveBegin("box", fmt.rate, fmt.toString())
+                // Live gets the take TRIM_MS late, so the end (the button's click) can be held back and dropped.
+                val toLive: ((ShortArray, Int) -> Unit)? = if (!live) null
+                    else if (trimClick) TailHold(fmt.rate * TRIM_MS / 1000) { p, k -> Talk.liveAudio(p, k, fmt.rate) }::push
+                    else { p, k -> Talk.liveAudio(p, k, fmt.rate) }
                 c.onPcm = { pcm, n ->
                     if (chain == null) monitor.write(pcm, n) else chain.process(pcm, n).let { monitor.write(it, it.size) }
-                    if (live) Talk.liveAudio(pcm, n, fmt.rate)
+                    toLive?.invoke(pcm, n)
                 }
                 monitor.start(fmt.rate)?.let { log(it) }
             }
@@ -425,6 +470,7 @@ object Hub : GadgetBle.Listener {
         ble.setMicGain(micGain)
         Talk.prewarm()
         if (!ble.console("box.mic $boxMic")) log("this box has no console: mic mode stays at its default")
+        if (boxAfe != "default") ble.console("box.afe $boxAfe")
         main.postDelayed({ fetchClips() }, 800)
     }
 

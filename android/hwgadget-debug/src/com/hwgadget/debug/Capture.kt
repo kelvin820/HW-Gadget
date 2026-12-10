@@ -105,6 +105,33 @@ class Capture(val fmt: AudioFormat) : AutoCloseable {
 
     companion object {
         fun dbfs(v: Double) = if (v < 1) -90.0 else 20 * log10(v / 32768.0)
+
+        fun peakDbOf(pcm: ShortArray): Double {
+            var p = 0
+            for (v in pcm) p = maxOf(p, kotlin.math.abs(v.toInt()))
+            return dbfs(p.toDouble())
+        }
+    }
+}
+
+/**
+ * Passes a stream on `hold` samples late, so its end can be dropped: whatever is still held when the stream stops
+ * is never sent (Live drops the box's button click this way). push may run on any one thread at a time.
+ */
+class TailHold(private val hold: Int, private val out: (ShortArray, Int) -> Unit) {
+    private var buf = ShortArray(hold + 4096)
+    private var n = 0
+
+    @Synchronized
+    fun push(pcm: ShortArray, k: Int) {
+        if (n + k > buf.size) buf = buf.copyOf(maxOf(buf.size * 2, n + k))
+        System.arraycopy(pcm, 0, buf, n, k)
+        n += k
+        val send = n - hold
+        if (send <= 0) return
+        out(buf.copyOf(send), send)
+        System.arraycopy(buf, send, buf, 0, hold)
+        n = hold
     }
 }
 

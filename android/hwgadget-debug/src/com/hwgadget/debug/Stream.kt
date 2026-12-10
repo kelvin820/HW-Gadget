@@ -10,28 +10,28 @@ import android.media.AudioFormat as AF
  * Plays speech as it arrives: push() pieces (any thread), finish() when there are no more; the output starts with
  * the first piece. stop() silences it at once (the user talked over it). One per reply.
  */
-class StreamPlayer(private val device: AudioDeviceInfo?, private val onFirstAudio: () -> Unit) {
+class StreamPlayer(private val device: AudioDeviceInfo?, private val onFirstAudio: () -> Unit) : ReplyOut {
     private val q = LinkedBlockingQueue<ShortArray>()
     private val end = ShortArray(0)
-    @Volatile var stopped = false
+    @Volatile override var stopped = false
         private set
     private var track: AudioTrack? = null
     private var rate = 0
     private var thread: Thread? = null
 
     @Synchronized
-    fun push(pcm: ShortArray, r: Int) {
+    override fun push(pcm: ShortArray, r: Int) {
         if (stopped || pcm.isEmpty()) return
         if (track == null) open(r)
         q.put(if (r == rate) pcm else resample(pcm, r, rate))
     }
 
-    fun finish() {
+    override fun finish() {
         q.put(end)
     }
 
     @Synchronized
-    fun stop() {
+    override fun stop() {
         stopped = true
         q.clear()
         q.put(end)

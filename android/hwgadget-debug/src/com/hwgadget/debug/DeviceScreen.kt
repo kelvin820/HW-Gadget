@@ -39,9 +39,11 @@ fun DeviceScreen() {
     var monVol by remember { mutableFloatStateOf(mon.volume.toFloat()) }
     var monOut by remember { mutableStateOf(mon.outputLabel ?: "System default") }
     var monDsp by remember { mutableStateOf(Hub.monitorDsp) }
-    val outs = remember { Talk.outputs().map { it.label } }
+    // The monitor plays the box's own mic: never back on the box's speaker.
+    val outs = remember { Talk.outputs().map { it.label }.filter { it != BoxSpeaker.LABEL } }
     var wanted by remember { mutableStateOf(ble.isWanted) }
     var boxMic by remember { mutableStateOf(Hub.boxMic) }
+    var boxAfe by remember { mutableStateOf(Hub.boxAfe) }
     var phoneGain by remember { mutableFloatStateOf(Hub.phoneMicGainDb.toFloat()) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
@@ -62,6 +64,11 @@ fun DeviceScreen() {
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text("麦克风增益：${gain.toInt()}（50 = 盒子的默认值）", style = MaterialTheme.typography.bodyLarge)
             Slider(gain, { gain = it }, valueRange = 1f..100f, onValueChangeFinished = { Hub.micGain = gain.toInt() })
+            SwitchRow("去掉放开按键的咔哒声", Hub.trimClick,
+                "盒子会录到自己放开按键的声音（在结尾前约 0.22 秒）。打开时每段盒子录音去掉最后 0.26 秒，" +
+                    "存下的录音和实时识别都套用（实时识别因此晚 0.26 秒送出）。气音测试里这个咔哒声让错字率多了约 7 个百分点") {
+                Hub.chooseTrimClick(it)
+            }
         }
 
         Section("盒子端处理（在盒子上跑，录音和离线片段都套用）") {
@@ -70,6 +77,12 @@ fun DeviceScreen() {
             }) {
                 boxMic = it
                 Hub.boxMic = it
+            }
+            Picker("降噪 / 回音消除", boxAfe, listOf("default", "off", "ns", "on"), {
+                when (it) { "default" -> "盒子预设"; "off" -> "关（原始声音）"; "ns" -> "只降噪"; else -> "降噪 + 回音消除" }
+            }) {
+                boxAfe = it
+                Hub.boxAfe = it
             }
             MicMeter()
             Text("即时切换（20 ms 淡入淡出）。电平是切换「之前」每颗麦克风各自的音量：用手指压住一颗，它的条会掉下去，" +

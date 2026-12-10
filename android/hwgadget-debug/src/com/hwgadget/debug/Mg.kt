@@ -27,6 +27,17 @@ object Mg {
     const val CMD_REQUEST_STATUS = 10
     const val CMD_GESTURE = 11
     const val CMD_SUPPORTED_FEATURES = 16
+    const val CMD_STREAM_AUDIO = 29
+    // stream_audio sub-commands (mgcommands.h, Audio playback)
+    const val SA_REQUEST_CAPS = 0
+    const val SA_REPORT_CAPS = 1
+    const val SA_START = 2
+    const val SA_STOP = 3
+    const val SA_REQUEST_BUFFER_UPDATE = 4
+    const val SA_BUFFER_UPDATE = 5
+    const val SA_FLUSH = 6
+    const val SA_KEEP = 0
+    const val SA_DROP = 1
     const val CMD_ERROR = 25
     const val CMD_GET_SETTINGS = 63
     const val CMD_AUDIO_QUEUE = 76
@@ -77,6 +88,7 @@ object Mg {
         else -> "type $t"
     }
 
+    fun u32(b: ByteArray, i: Int): Long = (u16(b, i).toLong()) or (u16(b, i + 2).toLong() shl 16)
     fun u16(b: ByteArray, i: Int) = (b[i].toInt() and 0xff) or ((b[i + 1].toInt() and 0xff) shl 8)
 }
 

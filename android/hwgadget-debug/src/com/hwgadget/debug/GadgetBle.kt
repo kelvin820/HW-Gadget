@@ -93,6 +93,35 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
     var captureRate = 16000
 
     val isWanted get() = wanted
+
+    /** The commands the box listed in supported_features this session (empty until ready). */
+    @Volatile var features: Set<Int> = emptySet()
+        private set
+    /** The agreed ATT MTU: one write carries at most mtu - 3 bytes. */
+    @Volatile var mtu = 23
+        private set
+    /** stream_audio notifications and stream_audio errors from the box (main thread): the box speaker's. */
+    @Volatile var onStream: ((ByteArray) -> Unit)? = null
+
+    /** A Control command as bytes (write without response, in order with everything else). */
+    fun sendBytes(v: ByteArray) {
+        val c = control ?: return
+        enqueue {
+            val g = gatt
+            if (g == null || !writeChar(g, c, v, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) opDone()
+        }
+    }
+
+    /** Bytes on Data (write without response), in order with the Control writes around them; false if not ready. */
+    fun writeData(v: ByteArray): Boolean {
+        val c = data ?: return false
+        if (!ready) return false
+        enqueue {
+            val g = gatt
+            if (g == null || !writeChar(g, c, v, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)) opDone()
+        }
+        return true
+    }
     val isReady get() = ready
 
     /** Bluetooth off drops the pending autoConnect with it: start over when it's back on. */
@@ -321,6 +350,8 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
     }
 
     private fun reset() {
+        features = emptySet()
+        mtu = 23
         gatt = null
         control = null
         data = null
@@ -472,6 +503,7 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) this@GadgetBle.mtu = mtu
             main.post { log("MTU $mtu") }
             g.discoverServices()
         }
@@ -581,11 +613,16 @@ class GadgetBle(private val ctx: Context, private val listener: Listener) {
                     captureList = describeCaptureList(p)
                 } else if (p.size >= 2 && (p[1].toInt() and 0xff) != Mg.SUB_FEATURE && !featuresSeen) {
                     featuresSeen = true
+                    features = (1 until p.size).map { p[it].toInt() and 0xff }.toSet()
                     // request_status answered: the session is ready (its typed lists come right after).
                     main.postDelayed({ onSessionReady() }, 300)
                 }
             }
-            Mg.CMD_ERROR -> log("<- error " + p.joinToString(" ") { "%02x".format(it) })
+            Mg.CMD_ERROR -> {
+                log("<- error " + p.joinToString(" ") { "%02x".format(it) })
+                if (p.size >= 2 && (p[1].toInt() and 0xff) == Mg.CMD_STREAM_AUDIO) onStream?.invoke(p)
+            }
+            Mg.CMD_STREAM_AUDIO -> onStream?.invoke(p)
             Mg.CMD_LIVE_CALL -> log("<- live_call (ignored: press and hold the talk button instead)")
         }
     }

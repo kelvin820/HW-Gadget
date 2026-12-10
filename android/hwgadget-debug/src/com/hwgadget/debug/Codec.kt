@@ -33,3 +33,29 @@ class Codec private constructor(private var handle: Long, val type: Int, val rat
         @JvmStatic private external fun nativeDecode(h: Long, input: ByteArray?, off: Int, len: Int, out: ShortArray): Int
     }
 }
+
+/** A native LC3 encoder (jni/mgcodec.c): 10 ms mono frames at rate (16000 or 24000). close() when done. */
+class Lc3Encoder private constructor(private var handle: Long, val rate: Int) : AutoCloseable {
+    val frameSamples = rate / 100
+
+    /** pcm[off, off + frameSamples) -> out[0, nbytes); false on bad arguments. */
+    fun encode(pcm: ShortArray, off: Int, nbytes: Int, out: ByteArray): Boolean =
+        handle != 0L && nativeEncode(handle, pcm, off, nbytes, out) == 0
+
+    override fun close() {
+        if (handle != 0L) nativeClose(handle)
+        handle = 0
+    }
+
+    companion object {
+        init {
+            System.loadLibrary("mgcodec")
+        }
+
+        fun open(rate: Int): Lc3Encoder? = nativeOpen(rate).let { if (it == 0L) null else Lc3Encoder(it, rate) }
+
+        @JvmStatic private external fun nativeOpen(rate: Int): Long
+        @JvmStatic private external fun nativeClose(h: Long)
+        @JvmStatic private external fun nativeEncode(h: Long, pcm: ShortArray, off: Int, nbytes: Int, out: ByteArray): Int
+    }
+}

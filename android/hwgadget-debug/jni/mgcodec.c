@@ -73,3 +73,40 @@ JNIEXPORT jint JNICALL Java_com_hwgadget_debug_Codec_nativeDecode(JNIEnv *env, j
     if (ib) (*env)->ReleaseByteArrayElements(env, in, ib, JNI_ABORT);
     return n;
 }
+
+/* ---- LC3 encoder (the box speaker's stream: 10 ms frames, mono) ---- */
+
+typedef struct {
+    int rate;
+    lc3_encoder_t lc3;
+    lc3_encoder_mem_48k_t mem;
+} enc_t;
+
+JNIEXPORT jlong JNICALL Java_com_hwgadget_debug_Lc3Encoder_nativeOpen(JNIEnv *env, jclass c, jint rate) {
+    enc_t *e = calloc(1, sizeof(*e));
+    if (!e) return 0;
+    e->rate = rate;
+    e->lc3 = lc3_setup_encoder(10000, rate, 0, &e->mem);
+    if (!e->lc3) { free(e); return 0; }
+    return (jlong)(intptr_t)e;
+}
+
+JNIEXPORT void JNICALL Java_com_hwgadget_debug_Lc3Encoder_nativeClose(JNIEnv *env, jclass c, jlong h) {
+    free((void *)(intptr_t)h);
+}
+
+/* One frame: pcm[off, off + rate/100) -> out[0, nbytes). 0 on success, -1 on bad arguments. */
+JNIEXPORT jint JNICALL Java_com_hwgadget_debug_Lc3Encoder_nativeEncode(JNIEnv *env, jclass c, jlong h,
+                                                                      jshortArray pcm, jint off, jint nbytes,
+                                                                      jbyteArray out) {
+    enc_t *e = (enc_t *)(intptr_t)h;
+    if (!e) return -1;
+    int fs = e->rate / 100;
+    if (off < 0 || off + fs > (*env)->GetArrayLength(env, pcm) || nbytes > (*env)->GetArrayLength(env, out)) return -1;
+    jshort *pb = (*env)->GetShortArrayElements(env, pcm, NULL);
+    jbyte *ob = (*env)->GetByteArrayElements(env, out, NULL);
+    int r = lc3_encode(e->lc3, LC3_PCM_FORMAT_S16, pb + off, 1, nbytes, ob);
+    (*env)->ReleaseShortArrayElements(env, pcm, pb, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, out, ob, 0);
+    return r;
+}
