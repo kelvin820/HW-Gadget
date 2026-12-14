@@ -17,6 +17,7 @@
 #include "muse_afe.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -30,9 +31,11 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "model_path.h"
 #include "muse_audio.h"
+#include "muse_console.h"
 
 /* "mg." tags are mirrored to the Nordic UART, so the app sees the result too. */
 static const char *TAG = "mg.afe";
@@ -442,8 +445,20 @@ void muse_afe_idle(bool idle)
     s_idle = idle;
 }
 
+/* A serial replay (muse_afe_replay_line) owns the state: the reading task's reads pass through meanwhile. s_in_proc
+ * is up while the reading task is inside, so a replay waits it out before taking over. */
+static atomic_bool s_replay, s_in_proc;
+static bool s_replaying;   /* the replay's own calls into process_core: no gap restarts (it runs faster than live) */
+static void process_core(int16_t *mono, size_t n);
+
 void muse_afe_process(int16_t *mono, size_t n)
 {
+    if (atomic_load(&s_replay)) return;
+    atomic_store(&s_in_proc, true);
+    if (atomic_load(&s_replay)) {
+        atomic_store(&s_in_proc, false);
+        return;
+    }
     if (s_idle) {
         if (!s_paused) {
             s_paused = true;
@@ -454,6 +469,7 @@ void muse_afe_process(int16_t *mono, size_t n)
                 muse_afe_log_state();
             }
         }
+        atomic_store(&s_in_proc, false);
         return;
     }
     if (s_paused) {
@@ -461,6 +477,12 @@ void muse_afe_process(int16_t *mono, size_t n)
         s_ref_on = s_mode == MUSE_AFE_ON;
         s_last_us = 0;   /* (below) a gap: start afresh */
     }
+    process_core(mono, n);
+    atomic_store(&s_in_proc, false);
+}
+
+static void process_core(int16_t *mono, size_t n)
+{
     int am = atomic_load(&s_aec_mode_req);
     if (am != s_aec_mode) {
         s_aec_mode = am;
@@ -476,7 +498,7 @@ void muse_afe_process(int16_t *mono, size_t n)
         s_want = want;
         s_mode = setup(want);
         if (s_mode != MUSE_AFE_OFF) restart();
-    } else if (s_mode != MUSE_AFE_OFF && now - s_last_us > GAP_US) {
+    } else if (s_mode != MUSE_AFE_OFF && !s_replaying && now - s_last_us > GAP_US) {
         restart();
     }
     s_last_us = now;
@@ -870,4 +892,198 @@ bool muse_afe_ns_lag_test(void)
         return false;
     }
     return true;
+}
+
+
+/* ---- Serial replay: recorded audio through the capture path's own processing (muse_afe.h) ---- */
+
+#define RP_MAX 320   /* samples per data line (20 ms, a live read's): 856 base64 characters, inside the 1024-byte line */
+
+static int16_t *s_rp_buf;
+static size_t s_rp_n;
+static int s_rp_cmd;                  /* 1 begin, 2 data, 3 end */
+static int s_rp_eng, s_rp_mix;        /* begin's */
+static int s_rp_save_mode, s_rp_save_eng, s_rp_save_mix;
+static int s_rp_lag;                  /* begin's answer: output delay in samples */
+static uint32_t s_rp_under0;
+static SemaphoreHandle_t s_rp_go, s_rp_done;
+static bool s_rp_open;
+
+/* Answers straight to the USB port (muse_console_write), whole: printf also goes out the 115200-baud console UART
+ * (the secondary console setup), which took ~75 ms per data line and could split one. */
+static void rp_say(const char *fmt, ...)
+{
+    static char line[RP_MAX * 2 * 4 / 3 + 32];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
+    line[n++] = '\n';
+    /* In pieces: the driver's TX ring is 256 bytes, and a write bigger than it is refused whole. */
+    for (int i = 0; i < n; i += 128) muse_console_write(line + i, n - i < 128 ? n - i : 128);
+}
+
+static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int b64_val(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
+/* Decodes into out (cap bytes); the byte count, or -1. */
+static int b64_decode(const char *s, uint8_t *out, int cap)
+{
+    int n = 0, bits = 0;
+    uint32_t acc = 0;
+    for (; *s && *s != '='; s++) {
+        int v = b64_val(*s);
+        if (v < 0) return -1;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n >= cap) return -1;
+            out[n++] = (uint8_t)(acc >> bits);
+        }
+    }
+    return n;
+}
+
+static void b64_encode(const uint8_t *in, int n, char *out)
+{
+    int o = 0;
+    for (int i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
+        out[o++] = B64[v >> 18 & 63];
+        out[o++] = B64[v >> 12 & 63];
+        out[o++] = i + 1 < n ? B64[v >> 6 & 63] : '=';
+        out[o++] = i + 2 < n ? B64[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+
+/* The replay's worker: NSNet2 wants a big stack (PSRAM, as the tests'), not the console task's. */
+static void rp_task(void *unused)
+{
+    for (;;) {
+        xSemaphoreTake(s_rp_go, portMAX_DELAY);
+        int cmd = s_rp_cmd;
+        if (cmd == 1) {
+            s_rp_save_mode = atomic_load(&s_mode_req);
+            s_rp_save_eng = atomic_load(&s_ns_eng_req);
+            s_rp_save_mix = atomic_load(&s_ns_mix);
+            atomic_store(&s_mode_req, s_rp_eng < 0 ? MUSE_AFE_OFF : MUSE_AFE_NS);
+            if (s_rp_eng >= 0) atomic_store(&s_ns_eng_req, s_rp_eng);
+            atomic_store(&s_ns_mix, s_rp_mix);
+            s_replaying = true;
+            s_want = atomic_load(&s_mode_req);
+            s_mode = setup(s_want);
+            if (s_mode != MUSE_AFE_OFF) restart();
+            s_last_us = esp_timer_get_time();
+            s_rp_under0 = s_under;
+            s_rp_lag = s_mode == MUSE_AFE_OFF ? 0 : LATENCY + s_ns_lag[s_ns_eng];
+        } else if (cmd == 2) {
+            process_core(s_rp_buf, s_rp_n);
+        } else {
+            atomic_store(&s_mode_req, s_rp_save_mode);
+            atomic_store(&s_ns_eng_req, s_rp_save_eng);
+            atomic_store(&s_ns_mix, s_rp_save_mix);
+            s_replaying = false;
+            s_want = -1;          /* the next live capture sets up afresh */
+            s_last_us = 0;
+            atomic_store(&s_replay, false);
+        }
+        xSemaphoreGive(s_rp_done);
+    }
+}
+
+static bool rp_run(int cmd)
+{
+    s_rp_cmd = cmd;
+    xSemaphoreGive(s_rp_go);
+    return xSemaphoreTake(s_rp_done, pdMS_TO_TICKS(5000)) == pdTRUE;
+}
+
+void muse_afe_replay_line(const char *arg)
+{
+    if (!strncmp(arg, "d ", 2)) {
+        static char out[RP_MAX * 2 * 4 / 3 + 8];
+        int nb = s_rp_open ? b64_decode(arg + 2, (uint8_t *)s_rp_buf, RP_MAX * 2) : -1;
+        if (nb < 0 || nb % 2) {
+            rp_say("@afe.rp err bad data");
+            return;
+        }
+        s_rp_n = nb / 2;
+        if (!rp_run(2)) {
+            rp_say("@afe.rp err timeout");
+            return;
+        }
+        b64_encode((const uint8_t *)s_rp_buf, nb, out);
+        rp_say("@afe.rp o %s", out);
+        return;
+    }
+    if (!strncmp(arg, "begin ", 6)) {
+        char eng[12] = "";
+        int mix = 100;
+        sscanf(arg + 6, "%11s %d", eng, &mix);
+        int e = !strcmp(eng, "off") ? -1 : !strcmp(eng, "webrtc") ? NS_WEBRTC : !strcmp(eng, "nsnet") ? NS_NSNET : -2;
+        const char *why = NULL;
+        if (e == -2) why = "engine: off | webrtc | nsnet";
+        else if (atomic_load(&s_running)) why = "a test is running";
+        else if (!s_paused && s_mode != MUSE_AFE_OFF && esp_timer_get_time() - s_last_us < 1000000)
+            why = "a capture is running";
+        if (!why && e == NS_NSNET && !s_nsn) {
+            int was = atomic_load(&s_ns_eng_req);
+            if (!muse_afe_set_ns_engine("nsnet")) why = "no nsnet model";
+            atomic_store(&s_ns_eng_req, was);
+            for (int i = 0; !why && !s_nsn && i < 100; i++) {
+                if (s_nsn_failed) why = "no nsnet model";
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            if (!why && !s_nsn) why = "nsnet still loading";
+        }
+        if (!why && !s_rp_buf) {
+            s_rp_buf = heap_caps_calloc(RP_MAX, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            s_rp_go = xSemaphoreCreateBinary();
+            s_rp_done = xSemaphoreCreateBinary();
+            if (!s_rp_buf || !s_rp_go || !s_rp_done ||
+                xTaskCreatePinnedToCoreWithCaps(rp_task, "afe_rp", PROBE_STACK, NULL, 5, NULL, 1,
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                heap_caps_free(s_rp_buf);
+                s_rp_buf = NULL;
+                why = "no memory";
+            }
+        }
+        if (why) {
+            rp_say("@afe.rp err %s", why);
+            return;
+        }
+        if (s_rp_open) rp_run(3);
+        atomic_store(&s_replay, true);
+        while (atomic_load(&s_in_proc)) vTaskDelay(1);
+        s_rp_eng = e;
+        s_rp_mix = mix < 0 ? 0 : mix > 100 ? 100 : mix;
+        if (!rp_run(1)) {
+            atomic_store(&s_replay, false);
+            rp_say("@afe.rp err timeout");
+            return;
+        }
+        s_rp_open = true;
+        rp_say("@afe.rp ready eng=%s mix=%d lag=%d chunk=%d", e < 0 ? "off" : s_ns_names[s_ns_eng], s_rp_mix,
+               s_rp_lag, s_ns_n);
+        return;
+    }
+    if (!strcmp(arg, "end")) {
+        uint32_t under = s_under - s_rp_under0;
+        if (s_rp_open) rp_run(3);
+        s_rp_open = false;
+        rp_say("@afe.rp done under=%u", (unsigned)under);
+        return;
+    }
+    rp_say("@afe.rp err usage: begin <off|webrtc|nsnet> [mix] | d <base64 pcm> | end");
 }

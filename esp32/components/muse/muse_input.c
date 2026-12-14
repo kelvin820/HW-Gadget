@@ -55,6 +55,9 @@
 #endif
 
 #include "muse_audio.h"
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+#include "muse_afe.h"
+#endif
 #include "muse_battery.h"
 #include "muse_ble.h"
 #include "muse_board.h"
@@ -2968,6 +2971,10 @@ static void serial_task(void *arg)
             bool whole = read_line(line ? line : none, line ? SERIAL_LINE : sizeof(none));
             if (line && whole && muse_local_press_console(line)) {
                 /* update.arm: the wired console's own word, an update with no press (never the Nordic UART's) */
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+            } else if (line && whole && !strncmp(line, "afe.rp ", 7)) {
+                muse_afe_replay_line(line + 7);   /* recorded takes through the capture processing (muse_afe.h) */
+#endif
             } else if (line && !console_command(line, whole)) {
                 muse_ble_command(line, MUSE_LINE_WIRED);   /* the physical console port's (the only wired origin) */
             }

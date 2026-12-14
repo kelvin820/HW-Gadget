@@ -118,3 +118,14 @@ int muse_afe_ns_mix(void);
  * False: a capture or another test is running. */
 bool muse_afe_ns_lag_test(void);
 
+/* ---- Serial replay (2026-12-14): recorded takes through the capture path's own processing ----
+ *
+ * The wired console's ">afe.rp ..." lines (muse_input.c), for comparing the noise suppressors on one recording:
+ *   begin <off|webrtc|nsnet> [mix]  takes over the processing state (live captures pass through unprocessed until
+ *                                   end), set up as a capture's start; answers
+ *                                   "@afe.rp ready eng=.. mix=.. lag=<samples> chunk=.."
+ *   d <base64 16 kHz s16le>         up to 320 samples through it, as a live read; answers "@afe.rp o <base64>"
+ *   end                             restores the mode, engine and mix; answers "@afe.rp done under=.."
+ * The output runs lag samples behind the input: feed lag samples of silence after the take and drop the first lag.
+ * Errors answer "@afe.rp err <why>". Written to the USB port alone (not the log), so nothing goes to the Nordic UART. */
+void muse_afe_replay_line(const char *arg);
