@@ -19,6 +19,10 @@
 #include "muse_home.h"
 #include "muse_swipe.h"
 #include "muse_mic_ring.h"
+#include "sdkconfig.h"
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+#include "muse_meter.h"
+#endif
 #include "muse_touch.h"
 #include "muse_turn_dot.h"
 #include "sdkconfig.h"
@@ -3785,6 +3789,9 @@ static void frame_tick_body(void)
     }
 #endif
     passcode_screens_tick();
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+    muse_meter_ui_tick();   /* the speaking-volume rings while capturing (muse_meter.h) */
+#endif
     muse_home_bench_tick();   /* the "Bench" mark, over whatever LVGL shows (over video: muse_call.c) */
     volume_watch();   /* before video, so a call's video shows it too */
 #if CONFIG_MUSE_VIDEO

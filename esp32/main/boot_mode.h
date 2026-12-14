@@ -27,6 +27,10 @@
  * Serial console (both images):
  *   >bootmode                        @bootmode <muse|debug> slot=<label> other=<label> <version>
  *   >bootmode=muse|debug|switch      boot the other slot and restart
+ *
+ * CONFIG_MUSE_BLE_DEBUG_AB (the 1.43C, no Muse): both slots hold debug builds,
+ * the other one the previous build; >bootmode=prev|switch boots it. A build
+ * booted that way stays pending until its boot is healthy (main/app.c).
  */
 
 /* "muse" or "debug": which image is running. */

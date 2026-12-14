@@ -1,0 +1,9 @@
+# The 1.43C as a debug-only box (no Muse image): both OTA slots hold debug
+# builds, the previous one kept for rollback, plus the ESP-SR model partition.
+# Load after devices/sdkconfig.muse-ble-debug (and -afe).
+CONFIG_MUSE_BLE_DEBUG_AB=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_143c_debug_ab.csv"
+# The ESP-SR models packed into the model partition (srmodels.bin): NSNet2 for
+# the "nsnet" noise suppression engine (muse_afe.c), VADNet1 for later.
+CONFIG_SR_NSN_NSNET2=y
+CONFIG_SR_VADN_VADNET1_MEDIUM=y

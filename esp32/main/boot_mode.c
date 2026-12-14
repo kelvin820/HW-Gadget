@@ -98,6 +98,16 @@ bool boot_mode_console(const char *line) {
     }
     if (*arg != '=') return false;
     arg++;
+#if CONFIG_MUSE_BLE_DEBUG_AB
+    /* Both slots hold debug builds: "prev" (or "switch") boots the other one. */
+    if (!strcmp(arg, "prev") || !strcmp(arg, "switch")) {
+        boot_mode_switch();
+    } else {
+        printf("@bootmode error no Muse image on this box: use prev or switch\n");
+        fflush(stdout);
+    }
+    return true;
+#endif
     bool known = !strcmp(arg, "muse") || !strcmp(arg, "debug");
     if (!strcmp(arg, "switch") || (known && strcmp(arg, boot_mode_name()) != 0)) {
         boot_mode_switch();

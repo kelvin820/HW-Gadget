@@ -852,7 +852,7 @@ endif
     # (a bool whose dependencies are unmet isn't written to sdkconfig).
     config MUSE_VOICE_AEC_SR
         string
-        default "y" if MUSE_VOICE_SOFTWARE_AEC
+        default "y" if MUSE_VOICE_SOFTWARE_AEC || MUSE_BLE_DEBUG_AFE
         default "n"
 
     config MUSE_HATCH_COMPACT_BUFFERS

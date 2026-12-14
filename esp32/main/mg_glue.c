@@ -19,6 +19,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_heap_caps.h"
@@ -29,6 +30,7 @@
 #include "app.h"
 #include "identity.h"
 #include "ble_server.h"
+#include "boot_mode.h"
 #include "led_status.h"
 #include "config_store.h"
 #include "link_pairing.h"
@@ -45,6 +47,11 @@
 #if CONFIG_MUSE_ENABLED
 #include "mgcommands.h"
 #include "muse_audio.h"
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+#include "muse_afe.h"
+#include "muse_micscan.h"
+#include "muse_meter.h"
+#endif
 #include "muse_audio_dma.h"
 #include "muse_battery.h"
 #include "muse_board.h"
@@ -377,6 +384,20 @@ static bool holds_no_wifi(void) {
 // unproven debug link, like the rest of this image), "box?" for the state.
 // RAM only; the app sends its choices again on each connection.
 //   box.mic both | 0 | 1 | board   the mic pair: averaged, one slot alone
+//   box.mic scan [s]               (debug AFE) the next s seconds (default 4) of talk-key audio: each slot's spectrum,
+//                                  their delay and what averaging them loses per band (muse_micscan.h)
+//   box.meter [on|off|dist N]      (debug AFE) the speaking-volume meter: its state, the rings shown or not, the
+//                                  mic's distance from the mouth in cm (sets the limits; muse_meter.h)
+//   box.boot muse                  restart into the standard Muse image (ota_0)
+//   box.boot prev                  (CONFIG_MUSE_BLE_DEBUG_AB) restart into the previous debug build
+//   box.afe on | ns | off | ?      captures' echo cancellation + noise suppression, NS alone, none; the state
+//   box.afe mode sr_low|sr_high|voip_low   the echo canceller's ESP-SR mode (voip_low default)
+//   box.afe engine webrtc|nsnet    the noise suppressor: WebRTC NS, or NSNet2 from the model partition (1.43C A/B)
+//   box.afe mix 0..100             % of the suppressed signal in the output (100 = all): NSNet2's strength knob
+//   box.afe nslag                  the engine's delay (lines the mix up), CPU and RAM, offline (no capture running)
+//   box.afe band                   each AEC mode's passband below / above 4 kHz, offline
+//   box.afe echo                   plays noise bursts, captures with off / ns / on: echo left in each (muse_afe.h)
+//   box.afe probe [MR|MMR] [high]  ESP-SR AEC + NS probe: RAM and CPU cost (muse_afe.h)
 static bool box_audio_line(const char *line) {
     static const char *const names[] = { "board", "both", "0", "1" };
     if (!strcmp(line, "box?")) {
@@ -395,7 +416,83 @@ static bool box_audio_line(const char *line) {
             }
         }
     }
-    ESP_LOGW("box", "%.32s: box.mic both|0|1|board, box?", line);
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+    if (!strcmp(line, "box.meter") || !strncmp(line, "box.meter ", 10)) {
+        const char *a = line[9] ? line + 10 : "";
+        if (!strcmp(a, "on") || !strcmp(a, "off")) muse_meter_set_shown(a[1] == 'n');
+        else if (!strncmp(a, "dist ", 5)) muse_meter_set_distance_cm(atoi(a + 5));
+        muse_meter_log();
+        return true;
+    }
+    if (!strcmp(line, "box.mic scan") || !strncmp(line, "box.mic scan ", 13)) {
+        muse_micscan_start(line[12] ? atoi(line + 13) : 4);
+        return true;
+    }
+    if (!strcmp(line, "box.afe on") || !strcmp(line, "box.afe ns") || !strcmp(line, "box.afe off")) {
+        muse_afe_set_mode(line[9] == 'n' ? MUSE_AFE_ON : line[8] == 'n' ? MUSE_AFE_NS : MUSE_AFE_OFF);
+        muse_afe_log_state();
+        return true;
+    }
+    if (!strncmp(line, "box.afe mode ", 13)) {
+        if (!muse_afe_set_aec_mode(line + 13)) ESP_LOGW("mg.afe", "afe mode: sr_low|sr_high|voip_low");
+        return true;
+    }
+    if (!strncmp(line, "box.afe engine ", 15)) {
+        if (!muse_afe_set_ns_engine(line + 15)) ESP_LOGW("mg.afe", "afe engine: webrtc|nsnet (nsnet needs its model)");
+        return true;
+    }
+    if (!strncmp(line, "box.afe mix ", 12)) {
+        muse_afe_set_ns_mix(atoi(line + 12));
+        return true;
+    }
+    if (!strcmp(line, "box.afe nslag")) {
+        muse_afe_ns_lag_test();
+        return true;
+    }
+    if (!strcmp(line, "box.afe band")) {
+        muse_afe_band_test();
+        return true;
+    }
+    if (!strcmp(line, "box.afe echo")) {
+        muse_voice_request_afe_echo();
+        return true;
+    }
+    if (!strcmp(line, "box.afe ?") || !strcmp(line, "box.afe")) {
+        muse_afe_log_state();
+        return true;
+    }
+    if (!strncmp(line, "box.afe probe", 13) && (line[13] == 0 || line[13] == ' ')) {
+        char fmt[8] = "";
+        const char *a = line[13] ? line + 14 : "";
+        size_t n = strcspn(a, " ");
+        if (n && n < sizeof(fmt) && strncmp(a, "high", 4)) {
+            memcpy(fmt, a, n);
+            a += n;
+            while (*a == ' ') a++;
+        }
+        muse_afe_probe(fmt, !strcmp(a, "high"));
+        return true;
+    }
+#endif
+#if CONFIG_MUSE_BLE_DEBUG_AB
+    if (!strcmp(line, "box.boot prev")) {
+        // Both slots hold debug builds: back to the previous one (it boots pending, as any switch).
+        if (!boot_mode_switch()) ESP_LOGW("mg.box", "box.boot: no previous build in the other slot");
+        return true;
+    }
+    if (!strcmp(line, "box.boot muse")) {
+        ESP_LOGW("mg.box", "box.boot: no Muse image on this box (box.boot prev boots the previous build)");
+        return true;
+    }
+    ESP_LOGW("box", "%.32s: box.mic both|0|1|board, box.boot prev, box?", line);
+#else
+    if (!strcmp(line, "box.boot muse")) {
+        // Only towards Muse: the open debug link can leave debug mode, never enter it.
+        if (!boot_mode_switch()) ESP_LOGW("mg.box", "box.boot: no Muse image in the other slot");
+        return true;
+    }
+    ESP_LOGW("box", "%.32s: box.mic both|0|1|board, box.boot muse, box?", line);
+#endif
     return true;
 }
 #endif

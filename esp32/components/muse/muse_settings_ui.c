@@ -260,6 +260,13 @@ static lv_obj_t *s_home_talk, *s_home_about, *s_home_power, *s_home_dev, *s_home
 static lv_obj_t *s_home_restart;
 static lv_obj_t *s_home_face;   /* Watch face */
 static int64_t s_power_armed_us, s_restart_armed_us;
+/* The other OTA slot's image (main/boot_mode.c, in the HW-Gadget builds): the
+ * Muse image and the BLE debug image switch to each other from here. Weak, so
+ * builds without boot_mode.c simply have no row. */
+extern const char *boot_mode_name(void) __attribute__((weak));
+extern bool boot_mode_switch(void) __attribute__((weak));
+static lv_obj_t *s_home_bootmode;
+static int64_t s_bootmode_armed_us;
 #if CONFIG_MUSE_VIDEO
 static lv_obj_t *s_home_camera;
 #endif
@@ -2553,6 +2560,24 @@ static void on_restart_row(lv_event_t *e)
     set_text(s_home_restart, "Tap again");
 }
 
+/* Switch to the other image (Muse <-> BLE debug), two taps within 3 s like
+ * Restart. The switch verifies the other slot's image and restarts into it;
+ * "Not installed" when that slot is empty. */
+static void on_bootmode_row(lv_event_t *e)
+{
+    (void)e;
+    int64_t now = esp_timer_get_time();
+    if (s_bootmode_armed_us && now - s_bootmode_armed_us < 3000000) {
+        s_bootmode_armed_us = 0;
+        if (!boot_mode_switch()) {
+            set_text(s_home_bootmode, "Not installed");
+        }
+        return;
+    }
+    s_bootmode_armed_us = now;
+    set_text(s_home_bootmode, "Tap again");
+}
+
 /* ---------- Developer (only in developer mode) ---------- */
 
 static lv_obj_t *s_dev_heap, *s_dev_up, *s_dev_restart_lbl, *s_dev_sw, *s_dev_tests, *s_tests_vib;
@@ -3136,6 +3161,16 @@ static void build_home(lv_obj_t *tile)
         s_restart_armed_us = 0;
         row(list, LV_SYMBOL_REFRESH, "Restart", &s_home_restart, on_restart_row, NULL);
     }
+    if (boot_mode_switch && boot_mode_name) {
+        s_bootmode_armed_us = 0;
+#if CONFIG_MUSE_BLE_DEBUG_AB
+        /* Both slots hold debug builds (the 1.43C): the other one is the previous build. */
+        row(list, LV_SYMBOL_LOOP, "Previous version", &s_home_bootmode, on_bootmode_row, NULL);
+#else
+        bool debug = !strcmp(boot_mode_name(), "debug");
+        row(list, LV_SYMBOL_SHUFFLE, debug ? "Muse mode" : "Debug mode", &s_home_bootmode, on_bootmode_row, NULL);
+#endif
+    }
     /* Developer: only while Developer mode is on. */
     lv_obj_t *dev = icon_row(list, MUSE_ICON_DEVELOPER, "Developer", NULL, on_nav, (void *)&DEV);
     s_home_dev = dev;
@@ -3209,6 +3244,12 @@ static void tick_home(void)
     }
     if (s_home_restart) {
         set_text(s_home_restart, s_restart_armed_us ? "Tap again" : "");
+    }
+    if (s_bootmode_armed_us && esp_timer_get_time() - s_bootmode_armed_us >= 3000000) {
+        s_bootmode_armed_us = 0;
+        if (s_home_bootmode) {
+            set_text(s_home_bootmode, "");
+        }
     }
 #if CONFIG_MUSE_VIDEO
     if (s_home_camera) {

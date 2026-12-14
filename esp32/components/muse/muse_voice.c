@@ -33,6 +33,9 @@
 #include "mg_loud1s.h"   /* the loudest 1 s window in the "recorded" line (header-only) */
 #include "muse_adpcm.h"
 #include "muse_audio.h"
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+#include "muse_afe.h"
+#endif
 #include "muse_mic_ring.h"
 #include "muse_board.h"
 #include "muse_chat.h"
@@ -366,6 +369,7 @@ static volatile bool s_monitor;
 static volatile float s_monitor_db = -100.0f;
 static volatile bool s_chirp;
 static volatile bool s_loopback;
+static volatile bool s_afe_echo;
 static volatile bool s_mp3test;
 static atomic_int s_call_view;
 static atomic_bool s_ptt_call;
@@ -542,7 +546,14 @@ static void pre_put(void)
 static void idle_capture(bool keep)
 {
     AT("idle mic read");
-    if (muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK) != ESP_OK) {
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+    muse_afe_idle(!keep);   /* nothing kept: unprocessed, no CPU (muse_afe.h) */
+    esp_err_t read = muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK);
+    muse_afe_idle(false);   /* every other read is a capture's */
+#else
+    esp_err_t read = muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK);
+#endif
+    if (read != ESP_OK) {
         vTaskDelay(pdMS_TO_TICKS(20));
         return;
     }
@@ -2619,7 +2630,7 @@ static void voice_task(void *arg)
              * does the wake word opt-in. Not muse_wakeword_listening(): it
              * reads false while resting, and briefly after a reply until the
              * wake task applies playback off. */
-            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
+            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !s_afe_echo && !client_playing() &&
                         !muse_wakeword_enabled();
 #if HOLD_NOTES
             /* A press goes first: send_held() leaves it queued and returns
@@ -2651,8 +2662,17 @@ static void voice_task(void *arg)
                 muse_state_wait_awake(s_waiting ? HELD_POLL_MS : REST_BACKSTOP_MS);
                 continue;
             }
-            if (s_chirp || s_mp3test || s_loopback) {
+            if (s_chirp || s_mp3test || s_loopback || s_afe_echo) {
                 claim_audio(true);
+            }
+            if (s_afe_echo) {
+                s_afe_echo = false;
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+                muse_wakeword_set_playback(true);
+                muse_afe_echo_test(voice_fed);
+                muse_wakeword_set_playback(false);
+#endif
+                pre_reset();
             }
             if (s_chirp) {
                 s_chirp = false;
@@ -2972,7 +2992,12 @@ esp_err_t muse_voice_start(QueueHandle_t queue)
         return ESP_FAIL;
     }
     /* Stack in PSRAM if there is any (this task never writes flash) to spare internal RAM for Wi-Fi/BLE. */
-    if (xTaskCreatePinnedToCoreWithCaps(voice_task, "muse_voice", 6144, NULL, 6, &s_voice_task, MUSE_AUDIO_CORE,
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+    const uint32_t stack = 10240;   /* the debug image's echo canceller and noise suppression run in its reads */
+#else
+    const uint32_t stack = 6144;
+#endif
+    if (xTaskCreatePinnedToCoreWithCaps(voice_task, "muse_voice", stack, NULL, 6, &s_voice_task, MUSE_AUDIO_CORE,
                                         MUSE_BIG_CAPS) != pdPASS) {
         /* Without the task nothing would ever rest the codecs, which
          * muse_audio_init() left open: on the Watcher that's ~33 mA. */
@@ -3014,6 +3039,12 @@ void muse_voice_request_chirp(void)
 void muse_voice_request_loopback(void)
 {
     s_loopback = true;
+    muse_state_nudge();
+}
+
+void muse_voice_request_afe_echo(void)
+{
+    s_afe_echo = true;
     muse_state_nudge();
 }
 

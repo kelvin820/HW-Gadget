@@ -79,6 +79,8 @@ void muse_voice_request_chirp(void);
 
 /* Runs muse_audio_loopback_test() at the current volume (when idle); results go to the log. */
 void muse_voice_request_loopback(void);
+/* Runs muse_afe_echo_test() (when idle; the debug image's AEC + NS). */
+void muse_voice_request_afe_echo(void);
 
 /* Bench test: decodes and plays a built-in MP3 reply. */
 void muse_voice_request_mp3test(void);

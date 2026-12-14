@@ -101,6 +101,33 @@ menu "Muse Gadget BLE audio (musegadgets protocol)"
             survives. Push-to-talk audio goes to any connected musegadgets
             central with no token proof: a debug tool, open to anyone in range.
 
+    config MUSE_BLE_DEBUG_AFE
+        bool "ESP-SR echo cancellation + noise suppression, debug image"
+        depends on MUSE_BLE_DEBUG_IMAGE && IDF_TARGET_ESP32S3 && SPIRAM
+        default n
+        help
+            Links ESP-SR's echo canceller and WebRTC noise suppression into
+            the debug image, on their own rather than through the AFE
+            wrapper (which links the esp-dl network engine, about 1.2 MB).
+            No VAD and no wake word (the talk button starts every turn), so
+            no model partition. 16 kHz only. For now "box.afe" on the
+            Nordic UART runs a probe that reports their RAM and CPU cost
+            (components/muse/muse_afe.c).
+
+    config MUSE_BLE_DEBUG_AB
+        bool "Both OTA slots hold debug images (no Muse): A/B with rollback"
+        depends on MUSE_BLE_DEBUG_IMAGE
+        default n
+        help
+            For a box that runs only the debug image (the 1.43C): the other
+            OTA slot holds the previous debug build instead of the Muse
+            image. C:/esp/flash143c.py writes a new build over USB to the
+            slot that isn't running, then ">bootmode=switch" boots it. Such
+            an image boots pending and is confirmed only once the boot guard
+            calls the boot healthy (BLE up, 30 s); a reset before that boots
+            the previous build again (bootloader rollback). The Settings row
+            and "box.boot prev" go back to the previous build.
+
     config MUSE_GADGET_BLE_SESSION
         bool "The gadget's own VM session over BLE (device session)"
         depends on MUSE_GADGET_BLE_STANDALONE
@@ -443,7 +470,7 @@ menu "Muse Gadget BLE audio (musegadgets protocol)"
 
     config MUSE_GADGET_BLE_MANUFACTURER
         string "Manufacturer name (Device Information)"
-        default "Waveshare" if MUSE_BOARD_WAVESHARE_S3_175C || MUSE_BOARD_WAVESHARE_S3_175 || MUSE_BOARD_WAVESHARE_S3_216 || MUSE_BOARD_WAVESHARE_S3_185C || MUSE_BOARD_WAVESHARE_C6_18 || MUSE_BOARD_WAVESHARE_C6_206 || MUSE_BOARD_WAVESHARE_S3_LCD7 || MUSE_BOARD_WAVESHARE_S3_LCD128
+        default "Waveshare" if MUSE_BOARD_WAVESHARE_S3_175C || MUSE_BOARD_WAVESHARE_S3_143C || MUSE_BOARD_WAVESHARE_S3_175 || MUSE_BOARD_WAVESHARE_S3_216 || MUSE_BOARD_WAVESHARE_S3_185C || MUSE_BOARD_WAVESHARE_C6_18 || MUSE_BOARD_WAVESHARE_C6_206 || MUSE_BOARD_WAVESHARE_S3_LCD7 || MUSE_BOARD_WAVESHARE_S3_LCD128
         default "Seeed Studio" if MUSE_BOARD_SENSECAP_WATCHER || MUSE_BOARD_RETERMINAL_STICKY
         default "M5Stack" if MUSE_BOARD_M5STACK_STOPWATCH || MUSE_BOARD_M5STACK_STICKS3 || MUSE_BOARD_M5STACK_STICKC_PLUS2 || MUSE_BOARD_M5STACK_CORES3 || MUSE_BOARD_M5STACK_CORE2 || MUSE_BOARD_M5STACK_CARDPUTER_ADV
         default "Freenove" if MUSE_BOARD_FNK0104B

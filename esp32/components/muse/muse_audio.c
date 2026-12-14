@@ -15,6 +15,10 @@
  */
 
 #include "muse_audio.h"
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+#include "muse_micscan.h"
+#include "muse_meter.h"
+#endif
 
 #include <math.h>
 #include <stdlib.h>
@@ -36,6 +40,9 @@
 #include "muse_settings.h"
 #include "muse_motion.h"
 #include "muse_spk_dsp.h"   /* the speech chain, on a board with muse_board_t.speaker_speech_chain */
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+#include "muse_afe.h"   /* echo cancellation + noise suppression on captures (debug image) */
+#endif
 
 static const char *TAG = "muse_audio";
 
@@ -86,6 +93,9 @@ static void mic_target(int mode, float *wl, float *wr)
 /* Mixes n stereo frames of s_in_stereo into mono floats in out, ramping the weights toward the asked mode. */
 static void mic_mix(float *out, size_t n)
 {
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+    muse_micscan_feed(s_in_stereo, n);   /* box.mic scan: the two slots before the mix */
+#endif
     float tl, tr;
     mic_target(s_mic_mode_req, &tl, &tr);
     if (s_wl < 0) {
@@ -826,6 +836,10 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
             memcpy(mono, s_fifo, n * sizeof(int16_t));
             memmove(s_fifo, s_fifo + n, (s_fifo_n - n) * sizeof(int16_t));
             s_fifo_n -= n;
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+            muse_meter_feed(mono, n);   /* the speaking-volume meter: before noise suppression */
+            muse_afe_process(mono, n);   /* noise suppression alone here (muse_afe.h); the wide ring stays raw */
+#endif
             muse_mirror_audio_capture(mono, n);
             s_read_pos += n;
             mono += n;
@@ -853,6 +867,10 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
             s_hpf_y1 = y;
             mono[i] = (int16_t)(y > 32767 ? 32767 : (y < -32768 ? -32768 : y));
         }
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+        muse_meter_feed(mono, n);   /* the speaking-volume meter: before noise suppression */
+        muse_afe_process(mono, n);   /* after the high-pass, ~28 ms later (muse_afe.h) */
+#endif
         muse_mirror_audio_capture(mono, n);
         s_read_pos += n;
         mono += n;
@@ -943,6 +961,9 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
             return ESP_FAIL;
         }
         muse_audio_tx_note_write(mono, n, mute);   /* in the DMA now: what a clear can hand back */
+#if CONFIG_MUSE_BLE_DEBUG_AFE
+        muse_afe_ref(mono, n, mute);   /* and what the echo canceller will hear come back */
+#endif
         mono += n;
         frames -= n;
     }

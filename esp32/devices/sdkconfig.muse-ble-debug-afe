@@ -1,0 +1,4 @@
+# ESP-SR audio front end in the BLE debug image (components/muse/muse_afe.c):
+# echo cancellation + noise suppression, no VAD, no wake word, so no model
+# partition. Load after devices/sdkconfig.muse-ble-debug.
+CONFIG_MUSE_BLE_DEBUG_AFE=y

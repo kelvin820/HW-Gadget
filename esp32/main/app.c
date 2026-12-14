@@ -4221,16 +4221,56 @@ static void __attribute__((noreturn)) run_safe_bluetooth_only(void) {
 // here; any musegadgets central (mg_ble_client.py, the debug app) connects by
 // name and gets the talk button's audio with no token proof.
 static void __attribute__((noreturn)) run_ble_debug(void) {
+#if CONFIG_MUSE_BLE_DEBUG_AB
+    // A/B debug box (both slots debug builds): a build >bootmode=switch just
+    // booted is PENDING_VERIFY, and it confirms itself only when the boot
+    // guard calls the boot healthy (BLE up, 30 s). Any reset before that, or
+    // no healthy boot in DEBUG_AB_VERIFY_S, boots the previous build again.
+    ESP_LOGW(TAG, "BLE DEBUG image (A/B): the other slot holds the previous build");
+    enum { DEBUG_AB_VERIFY_S = 120 };
+    esp_ota_img_states_t ab_state;
+    const esp_partition_t *ab_run = esp_ota_get_running_partition();
+    bool ab_pending = ab_run && esp_ota_get_state_partition(ab_run, &ab_state) == ESP_OK
+                      && ab_state == ESP_OTA_IMG_PENDING_VERIFY;
+    if (ab_pending) {
+        ESP_LOGW(TAG, "new build in %s: pending until the boot is healthy", ab_run->label);
+    } else if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
+        ESP_LOGW(TAG, "esp_ota_mark_app_valid_cancel_rollback failed");
+    }
+#else
     ESP_LOGW(TAG, "BLE DEBUG image: Wi-Fi and Muse stay off; >bootmode=muse returns to the Muse image");
     if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
         ESP_LOGW(TAG, "esp_ota_mark_app_valid_cancel_rollback failed");
     }
+#endif
     s_setup_stage = "debug";
     start_ble_setup_server_if_needed();   // under the DBG- identity
+#if CONFIG_MUSE_BLE_DEBUG_AB && CONFIG_MUSE_BOOTGUARD
+    // The debug image never armed the boot guard, so no boot of it ever counted healthy (every reset a failed
+    // boot: three quick ones went to SAFE or download mode). Here: healthy once BLE advertised or connected and
+    // 30 s passed, which is also what confirms a new A/B build. No stay-reachable resets.
+    muse_bootguard_set_reachable(ble_server_ever_reachable);
+    muse_bootguard_arm();
+#endif
     log_banner(esp_app_get_description());
     stack_monitor_t stack = STACK_MONITOR_INIT;
     for (unsigned tick = 0;; tick++) {
         vTaskDelay(pdMS_TO_TICKS(1000));
+#if CONFIG_MUSE_BLE_DEBUG_AB
+        if (ab_pending && muse_bootguard_is_healthy()) {
+            ab_pending = false;
+            if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+                ESP_LOGW(TAG, "new build confirmed (boot healthy); the previous build stays in the other slot");
+            } else {
+                ESP_LOGE(TAG, "esp_ota_mark_app_valid_cancel_rollback failed");
+            }
+        } else if (ab_pending && tick >= DEBUG_AB_VERIFY_S) {
+            ESP_LOGE(TAG, "new build never got healthy in %d s: back to the previous build", DEBUG_AB_VERIFY_S);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            esp_ota_mark_app_invalid_rollback_and_reboot();
+            ab_pending = false;   // only returns when there is nothing valid to go back to
+        }
+#endif
         if (tick % 30) continue;
         ESP_LOGI(HEARTBEAT_TAG, "hb t=%llds DEBUG ble-only client=%s int=%uK/%uK min=%uK psram=%uK",
                  esp_timer_get_time() / 1000000, mg_ble_connected() ? "connected" : "none",

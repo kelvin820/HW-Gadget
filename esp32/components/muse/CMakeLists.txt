@@ -121,6 +121,11 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "muse_chat_link.c")   # text replies over Link's session
     endif()
     list(APPEND srcs "muse_chat_text.c")
+    if(CONFIG_MUSE_BLE_DEBUG_AFE)
+        list(APPEND srcs "muse_afe.c")   # ESP-SR audio front end, debug image (for now its probe)
+        list(APPEND srcs "muse_micscan.c")   # box.mic scan: the two mic slots compared
+        list(APPEND srcs "muse_meter.c")   # the speaking-volume meter: rings while capturing
+    endif()
     if(CONFIG_MUSE_CJK_FONT_NOTO)
         list(APPEND srcs "fonts/muse_font_cjk_noto_16.c")   # captions' CJK fallback
     elseif(CONFIG_MUSE_CJK_FONT)

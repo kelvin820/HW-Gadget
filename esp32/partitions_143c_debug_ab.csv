@@ -1,0 +1,14 @@
+# Name,    Type, SubType, Offset,   Size,    Flags
+# The 1.43C running only the BLE debug image (CONFIG_MUSE_BLE_DEBUG_AB): two
+# 3.5 MB slots for the current and previous debug builds (rollback), and the
+# ESP-SR model partition (nsnet2 + vadnet1, about 0.62 MB). nvs, phy and the
+# production blocks stay where partitions_muse_8mb.csv has them, so settings,
+# bonds and the SDK token survive the change of table.
+nvs,       data, nvs,     0x11000,  0xC000,
+otadata,   data, ota,     0x1D000,  0x2000,
+phy_init,  data, phy,     0x1F000,  0x1000,
+ota_0,     app,  ota_0,   0x20000,  0x380000,
+ota_1,     app,  ota_1,   0x3A0000, 0x380000,
+model,     data, spiffs,  0x720000, 0xC0000,
+prod_data, data, 0x40,    0x7E0000, 0x1000,
+prod_bak,  data, 0x41,    0x7E1000, 0x1000,

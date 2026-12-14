@@ -385,7 +385,7 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
     chan_cfg.auto_clear = true;
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &tx, &rx), TAG, "i2s chan");
     const i2s_std_config_t std_cfg = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(MUSE_AUDIO_RATE),
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(MUSE_AUDIO_BUS_RATE),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_MCLK,
@@ -564,7 +564,9 @@ static const muse_board_t s_board = {
     .panel_sleep = panel_sleep,
     .display_pause = display_pause,
     .audio_init = audio_init,
-    .mic_slot = -1,   /* dual mics, mixed */
+    /* MIC2 (slot 1, by the button, nearer the mouth) alone: averaging the two combs the highs. MIC1 hears speech
+     * ~0.23 ms before MIC2, so their average notches ~2.1 and ~6.4 kHz (-9 / -7 dB, box.mic scan 2026-12-12). */
+    .mic_slot = 1,
     .set_mic_gain = NULL,   /* default: esp_codec_dev_set_in_gain */
     .poll_buttons = poll_buttons,
     .wait_buttons = wait_buttons,
