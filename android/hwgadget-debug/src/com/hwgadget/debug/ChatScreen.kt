@@ -161,16 +161,20 @@ private fun TurnView(t: Turn) {
 @Composable
 private fun LiveBar() {
     var text by remember { mutableStateOf("") }
+    var db by remember { mutableDoubleStateOf(-90.0) }
     LaunchedEffect(UiState.capturing) {
         while (UiState.capturing) {
             val c = Hub.liveCapture
-            text = if (c != null) "盒子录音中 %.1f s · %.0f dBFS".format(c.seconds, c.levelDb) else "盒子录音中…"
-            delay(100)
+            text = if (c != null) "盒子录音中 %.1f s".format(c.seconds) else "盒子录音中…"
+            db = c?.levelDb ?: -90.0
+            delay(50)
         }
         text = ""
     }
-    if (text.isNotEmpty()) Text(text, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+    if (text.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        Text(text, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+        LevelMeter(db, Modifier.fillMaxWidth().padding(top = 2.dp), height = 22.dp)
+    }
 }
 
 @Composable
@@ -315,13 +319,14 @@ private fun InputBar() {
             Box(contentAlignment = Alignment.Center) {
                 Text(when {
                     connecting -> "正在接通耳机麦克风…先别说话"
-                    holding -> "已接通，说吧 · 放开送出 · %.0f dBFS".format(level)
+                    holding -> "已接通，说吧 · 放开送出"
                     useHeadset && headset != null -> "按住用蓝牙耳机麦克风说话"
                     useWired && wiredName != null -> "按住用有线耳机麦克风说话"
                     else -> "按住用手机麦克风说话"
                 }, color = fg)
             }
         }
+        if (holding) LevelMeter(level, Modifier.fillMaxWidth().padding(top = 6.dp), active = ready, height = 22.dp)
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
             OutlinedTextField(text, { text = it }, Modifier.weight(1f), placeholder = { Text("或打字测试 LLM 和 TTS") },
                 maxLines = 3)

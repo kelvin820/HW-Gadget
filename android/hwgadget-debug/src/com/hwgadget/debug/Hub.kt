@@ -87,13 +87,73 @@ object Hub : GadgetBle.Listener {
         set(v) {
             field = v
             prefs.edit().putString("box_afe", v).apply()
-            if (ble.isReady && v != "default") ble.console("box.afe $v")
+            // In call the box stays on NS whatever is picked here (only "on" adds AEC to it).
+            if (!ble.isReady) return
+            if (boxUse == "call") ble.console(if (v == "on") "box.afe on" else "box.afe ns")
+            else if (v != "default") ble.console("box.afe $v")
         }
 
-    var boxMic = "both"
+    /** The box's echo-canceller mode (box.afe mode sr_low | sr_high | voip_low | voip_high), "default" = the box's. */
+    var boxAec = "default"
         set(v) {
             field = v
-            prefs.edit().putString("box_mic", v).apply()
+            prefs.edit().putString("box_aec", v).apply()
+            if (ble.isReady && v != "default") ble.console("box.afe mode $v")
+        }
+
+    /**
+     * What the box's mic is for: "asr" (AI 对话: boxAfe as picked, engine asrEngine) or "call" (远程麦克风, a person
+     * listens: NS with NSNet2 at mix 100, which the user ranked best by ear but which eats whisper for ASR, CER
+     * 48-77 %). The engine is RAM state on the box (back to webrtc at boot), so it's sent at every connect and switch;
+     * a switch takes effect from the box's next take.
+     */
+    var boxUse by mutableStateOf("asr"); private set
+
+    fun chooseBoxUse(v: String) {
+        val was = boxUse
+        boxUse = v
+        prefs.edit().putString("box_use", v).apply()
+        if (ble.isReady) sendBoxNs(leavingCall = was == "call" && v != "call")
+    }
+
+    /** The box's NS engine for "asr": "webrtc" (best Doubao CER) or "nsnet". */
+    var asrEngine by mutableStateOf("webrtc"); private set
+
+    fun chooseAsrEngine(v: String) {
+        asrEngine = v
+        prefs.edit().putString("asr_engine", v).apply()
+        if (ble.isReady && boxUse == "asr") ble.console("box.afe engine $v")
+    }
+
+    /**
+     * Gain on what the listener hears in "call" (the monitor), dB: NSNet2 also lowers the whisper itself by ~10-11 dB
+     * (-32.5 -> -44.4 dBFS in quiet), so without it the other side hears a quieter voice. ASR and saved takes are raw.
+     */
+    var callGainDb by mutableStateOf(10); private set
+
+    fun chooseCallGain(v: Int) {
+        callGainDb = v
+        prefs.edit().putInt("call_gain", v).apply()
+    }
+
+    /** Sends the AFE and engine for boxUse. leavingCall: undo call's forced NS when the ASR AFE is the box's default. */
+    private fun sendBoxNs(leavingCall: Boolean = false) {
+        if (boxUse == "call") {
+            if (boxAfe != "on") ble.console("box.afe ns")   // "on" (NS + AEC) already includes NS
+            ble.console("box.afe engine nsnet")
+            ble.console("box.afe mix 100")
+        } else {
+            // "default" on the 1.43C debug image is off (raw), the ASR decision; only reset it if call changed it.
+            if (boxAfe != "default") ble.console("box.afe $boxAfe") else if (leavingCall) ble.console("box.afe off")
+            ble.console("box.afe engine $asrEngine")
+        }
+    }
+
+    /** "board": the board's own choice (1.43C: MIC2 alone, near the mouth; averaging both comb-filters 2-7 kHz). */
+    var boxMic = "board"
+        set(v) {
+            field = v
+            prefs.edit().putString("box_mic2", v).apply()
             if (ble.isReady) ble.console("box.mic $v")
         }
     var monitorDsp = false
@@ -194,8 +254,12 @@ object Hub : GadgetBle.Listener {
         micGain = prefs.getInt("mic_gain", 50)
         dsp = DspSettings.decode(prefs.getString("dsp", null))
         monitorDsp = prefs.getBoolean("mon_dsp", false)
-        boxMic = prefs.getString("box_mic", "both") ?: "both"
+        boxMic = prefs.getString("box_mic2", "board") ?: "board"   // new key: the old "both" default is dropped
         boxAfe = prefs.getString("box_afe", "default") ?: "default"
+        boxAec = (prefs.getString("box_aec", "default") ?: "default").let { if (it == "voip_high") "default" else it }
+        boxUse = prefs.getString("box_use", "asr") ?: "asr"
+        asrEngine = prefs.getString("asr_engine", "webrtc") ?: "webrtc"
+        callGainDb = prefs.getInt("call_gain", 10)
         trimClick = prefs.getBoolean("trim_click", true)
         talkMic = prefs.getString("talk_mic", "phone") ?: "phone"
         headsetLink = prefs.getString("headset_link", "auto") ?: "auto"
@@ -230,7 +294,7 @@ object Hub : GadgetBle.Listener {
         val trim = trimClick
         val pcm = if (trim) trimTail(c.samples(), c.fmt.rate) else c.samples()
         return saveRecording(prefix, pcm, c.fmt.rate,
-            c.fmt.toString() + (if (offline) "" else " · mic ${if (boxMic == "both") "avg" else boxMic}") +
+            c.fmt.toString() + (if (offline) "" else " · mic ${when (boxMic) { "both" -> "avg"; "board" -> "board"; else -> boxMic }}") +
                 if (trim) " · click cut" else "",
             wall, c.frames, if (trim) Capture.peakDbOf(pcm) else c.peakDb, offline)
     }
@@ -305,6 +369,18 @@ object Hub : GadgetBle.Listener {
             } else {
                 // The chain adds ~35 ms (the noise suppressor's window, the limiter's look-ahead).
                 val chain = if (monitorDsp && dsp.anyOn) Dsp.Chain(fmt.rate, dsp) else null
+                // Call: make up for NSNet2's level drop on what the listener hears (Live and the saved take stay raw).
+                val g = if (boxUse == "call" && callGainDb != 0) Math.pow(10.0, callGainDb / 20.0).toFloat() else 1f
+                // Soft knee above -6 dBFS so a loud word after +10 dB rounds off instead of clipping hard.
+                val toMonitor: (ShortArray, Int) -> Unit = if (g == 1f) monitor::write else { p, k ->
+                    val y = ShortArray(k) { i ->
+                        val x = p[i] * g / 32768f
+                        val a = kotlin.math.abs(x)
+                        val s = if (a <= 0.5f) x else kotlin.math.sign(x) * (0.5f + 0.5f * kotlin.math.tanh((a - 0.5f) / 0.5f))
+                        (s * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+                    }
+                    monitor.write(y, k)
+                }
                 // Live mode: the take also goes to the model as it's spoken.
                 val live = Talk.liveBegin("box", fmt.rate, fmt.toString())
                 // Live gets the take TRIM_MS late, so the end (the button's click) can be held back and dropped.
@@ -312,7 +388,7 @@ object Hub : GadgetBle.Listener {
                     else if (trimClick) TailHold(fmt.rate * TRIM_MS / 1000) { p, k -> Talk.liveAudio(p, k, fmt.rate) }::push
                     else { p, k -> Talk.liveAudio(p, k, fmt.rate) }
                 c.onPcm = { pcm, n ->
-                    if (chain == null) monitor.write(pcm, n) else chain.process(pcm, n).let { monitor.write(it, it.size) }
+                    if (chain == null) toMonitor(pcm, n) else chain.process(pcm, n).let { toMonitor(it, it.size) }
                     toLive?.invoke(pcm, n)
                 }
                 monitor.start(fmt.rate)?.let { log(it) }
@@ -470,7 +546,8 @@ object Hub : GadgetBle.Listener {
         ble.setMicGain(micGain)
         Talk.prewarm()
         if (!ble.console("box.mic $boxMic")) log("this box has no console: mic mode stays at its default")
-        if (boxAfe != "default") ble.console("box.afe $boxAfe")
+        sendBoxNs()
+        if (boxAec != "default") ble.console("box.afe mode $boxAec")
         main.postDelayed({ fetchClips() }, 800)
     }
 

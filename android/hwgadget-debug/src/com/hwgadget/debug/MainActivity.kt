@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
@@ -98,7 +99,7 @@ fun App() {
         Scaffold(bottomBar = {
             NavigationBar {
                 val items = listOf("对话" to Icons.Default.Face, "管线" to Icons.Default.Build,
-                    "实验" to Icons.Default.List, "设备" to Icons.Default.Settings)
+                    "录制" to Icons.Default.Edit, "实验" to Icons.Default.List, "设备" to Icons.Default.Settings)
                 items.forEachIndexed { i, (name, icon) ->
                     NavigationBarItem(selected = tab == i, onClick = { tab = i },
                         icon = { Icon(icon, null) }, label = { Text(name) })
@@ -109,7 +110,8 @@ fun App() {
                 when (tab) {
                     0 -> ChatScreen()
                     1 -> PipelineScreen()
-                    2 -> LabScreen()
+                    2 -> RecordScreen()
+                    3 -> LabScreen()
                     else -> DeviceScreen()
                 }
             }

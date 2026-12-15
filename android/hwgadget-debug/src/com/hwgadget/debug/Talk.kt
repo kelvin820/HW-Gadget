@@ -126,7 +126,7 @@ object Talk {
 
     // ---- Live (LiveSession): the audio goes to the model while the user talks ----
 
-    private var live: LiveSession? = null
+    private var live: LiveLink? = null
     /** The turn the Live answer belongs to: the latest press. Main thread. */
     private var liveTurn: Turn? = null
     private var liveSp: ReplyOut? = null
@@ -134,18 +134,26 @@ object Talk {
     private var liveRate = 24000
     private var liveEndNs = 0L
     private var liveStartNs = 0L
-    @Volatile private var liveFeeding: LiveSession? = null
+    @Volatile private var liveFeeding: LiveLink? = null
+
+    /** Closes the Live session (its provider, voice or prompt changed): the next press opens a new one. Main thread. */
+    fun resetLive() {
+        live?.close()
+        live = null
+        prewarm()
+    }
 
     /** Opens the Live session ahead of the first press (the handshake takes a moment). Main thread. */
     fun prewarm() {
         if (auto && Ai.config.live && live?.open != true) session()
     }
 
-    private fun session(): LiveSession? {
+    private fun session(): LiveLink? {
         live?.takeIf { it.open }?.let { return it }
         val c = Ai.config
-        val key = Ai.key("gemini") ?: return null
-        val s = LiveSession(key, c.liveModel, c.system, c.ttsVoice, liveListener)
+        val key = Ai.key(c.liveProvider) ?: return null
+        val s = if (c.liveProvider == "doubao") DuplexSession(key, c.system, c.liveVoice, liveListener)
+            else LiveSession(key, c.liveModel, c.system, c.ttsVoice, liveListener)
         live = s
         s.connect()
         return s
@@ -153,7 +161,7 @@ object Talk {
 
     private val liveListener = object : LiveSession.Listener {
         override fun onInputText(text: String) = post { t ->
-            t.heard = (t.heard ?: "") + text
+            t.heard = if (text.startsWith(DuplexSession.REPLACE)) text.substring(1) else (t.heard ?: "") + text
             if (t.asrMs == 0L && liveEndNs > 0) t.asrMs = (System.nanoTime() - liveEndNs) / 1_000_000
         }
         // Until this press ends, answer text/audio/turnComplete are the tail of the answer it cut off: dropped.
@@ -255,7 +263,7 @@ object Talk {
         liveStartNs = System.nanoTime()
         val s = session()
         if (s == null) {
-            t.error = "Gemini API key not set (管线 → API keys)"
+            t.error = "${Ai.provider(Ai.config.liveProvider)?.name ?: "Gemini"} API key not set (管线 → API keys)"
             return false
         }
         t.stage = "聆听中…"

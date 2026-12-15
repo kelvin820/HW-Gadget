@@ -10,7 +10,8 @@ answer). Files without a .ref.txt are the silent / noise clips: used for the noi
 
 The request is the app's own (Gemini.kt): the default ASR prompt plus the whisper hint, temperature 0.
 The key comes from the GEMINI_API_KEY environment variable, or (Windows) the user's saved one (setx). It is never
-printed or written anywhere.
+printed or written anywhere. --model doubao uses Doubao's realtime model (Seeduplex) as the ASR instead, with
+SEEDUPLEX_API_KEY the same way (it takes no prompt: --hotwords gives it words to expect).
 
 Variants of TEST (each also saved as WAV in OUT_DIR/audio, to listen to):
   raw     as recorded
@@ -43,6 +44,11 @@ PROMPT = ("Transcribe this audio exactly as spoken, in the language spoken (Chin
 HINT = ("The speaker is whispering, so there is no pitch and Mandarin tones can't be heard. Work out each word from "
         "the consonants, the vowels and the context: pick the words that make the most sense together, don't leave "
         "out quiet words, and write numbers in Chinese characters.")
+SPEED = 1.0     # --speed: how many times real time the take is sent (Doubao)
+TWOPASS = False  # --twopass: Doubao's second-pass ASR over each finished utterance
+GAIN_DB = 0.0   # --gain: dB added before sending (Doubao)
+LEAD_S = 0.5    # --lead: seconds of silence sent before the take (Doubao)
+HOTWORDS = []   # --hotwords: Doubao's ASR context (Gemini takes the prompt instead)
 N, HOP = 512, 256
 
 
@@ -126,7 +132,111 @@ def cer(ref, hyp):
     return prev[-1] / len(r), prev[-1], len(r)
 
 
+DUPLEX = "wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue"
+
+
+def doubao_key():
+    k = os.environ.get("SEEDUPLEX_API_KEY")
+    if not k and sys.platform == "win32":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as h:
+                k = winreg.QueryValueEx(h, "SEEDUPLEX_API_KEY")[0]
+        except OSError:
+            pass
+    if not k:
+        sys.exit("No SEEDUPLEX_API_KEY: set it yourself first (setx SEEDUPLEX_API_KEY ...), then run again.")
+    return k.strip()
+
+
+def transcribe_doubao(x, sr, key, hotwords=()):
+    """Doubao's realtime model (Seeduplex, 1.2.6.1) as an ASR: the take at real-time pace plus 1.5 s of silence,
+    the user transcripts it returns (one per utterance it hears), then the session is closed (its spoken reply is
+    not waited for). It takes no prompt; hotwords go to its ASR context."""
+    import asyncio
+    import websockets
+    if sr != 16000:
+        t = np.arange(int(len(x) * 16000 / sr)) * sr / 16000
+        x = np.interp(t, np.arange(len(x)), x)
+    x = x * 10 ** (GAIN_DB / 20)
+    lead = np.zeros(int(16000 * LEAD_S))   # silence before: its voice detection clips a take's first word otherwise
+    pcm = (np.clip(np.concatenate([lead, x, np.zeros(24000)]), -1, 1) * 32767).astype("<i2").tobytes()   # x: +-1 floats
+    extra = {"enable_asr_twopass": True} if TWOPASS else {}
+    if hotwords:
+        extra["context"] = {"hotwords": [{"word": w} for w in hotwords]}
+    asr = {"extra": extra} if extra else {}
+
+    async def run():
+        texts, open_items = [], set()
+        async with websockets.connect(DUPLEX, additional_headers={"X-Api-Key": key}, max_size=None) as ws:
+            await ws.send(json.dumps({"type": "session.create", "session": {
+                "model": "1.2.6.1", "instructions": "",
+                "audio": {"input": {"format": {"type": "pcm", "rate": 16000}},
+                          "output": {"format": {"type": "pcm_s16le", "rate": 24000},
+                                     "voice": "zh_female_vv_jupiter_bigtts"}}},
+                "extension": {"asr": asr, "tts": {}, "dialog": {}}}))
+            sent = asyncio.Event()
+
+            async def send():
+                for i in range(0, len(pcm), 640):
+                    await ws.send(json.dumps({"type": "input_audio_buffer.append",
+                                              "audio": base64.b64encode(pcm[i:i + 640]).decode()}))
+                    await asyncio.sleep(0.02 / SPEED)
+                sent.set()
+
+            task = None
+            try:
+                while True:
+                    try:
+                        m = await asyncio.wait_for(ws.recv(), 1.0)
+                    except asyncio.TimeoutError:
+                        if sent.is_set() and not open_items:
+                            break
+                        continue
+                    if isinstance(m, bytes):
+                        continue
+                    e = json.loads(m)
+                    t = e.get("type", "")
+                    if t == "session.created" and task is None:
+                        task = asyncio.create_task(send())
+                    elif t == "conversation.item.input_audio_transcription.started":
+                        open_items.add(e.get("item_id"))
+                    elif t == "conversation.item.input_audio_transcription.completed":
+                        open_items.discard(e.get("item_id"))
+                        texts.append(e.get("text", ""))
+                        if sent.is_set() and not open_items:
+                            break
+                    elif t == "conversation.item.input_audio_transcription.failed":
+                        open_items.discard(e.get("item_id"))
+                    elif t == "error":
+                        raise RuntimeError(json.dumps(e, ensure_ascii=False)[:200])
+            finally:
+                if task:
+                    task.cancel()
+                try:
+                    await ws.send(json.dumps({"type": "session.close"}))
+                except Exception:
+                    pass
+        return "".join(texts).strip()
+
+    for attempt in range(3):
+        try:
+            return asyncio.run(run())
+        except websockets.exceptions.InvalidStatus as e:
+            code = e.response.status_code
+            if code in (401, 403):
+                sys.exit(f"The key was refused (HTTP {code}): check SEEDUPLEX_API_KEY. Nothing more was sent.")
+            if attempt == 2:
+                raise RuntimeError(f"HTTP {code}") from None
+        except (OSError, RuntimeError, websockets.exceptions.ConnectionClosed) as e:   # RuntimeError: an error event
+            if attempt == 2:
+                raise RuntimeError(f"{type(e).__name__}: {e}") from None
+        time.sleep(3)
+
+
 def transcribe(x, sr, model, prompt, key):
+    if model == "doubao":
+        return transcribe_doubao(x, sr, key, HOTWORDS)
     body = {"contents": [{"role": "user", "parts": [
         {"text": prompt},
         {"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav_bytes(x, sr)).decode()}}]}],
@@ -228,7 +338,13 @@ def main():
     ap.add_argument("ref_dir")
     ap.add_argument("test_dir")
     ap.add_argument("out_dir")
-    ap.add_argument("--model", default="gemini-3.5-flash-lite")
+    ap.add_argument("--model", default="gemini-3.5-flash-lite",
+                    help="a Gemini model, or 'doubao' (Seeduplex realtime ASR, key from SEEDUPLEX_API_KEY)")
+    ap.add_argument("--speed", type=float, default=1.0, help="Doubao: send the take this many times real time")
+    ap.add_argument("--twopass", action="store_true", help="Doubao: enable_asr_twopass")
+    ap.add_argument("--gain", type=float, default=0.0, help="Doubao: dB of gain before sending (clipped)")
+    ap.add_argument("--lead", type=float, default=0.5, help="Doubao: seconds of silence before each take")
+    ap.add_argument("--hotwords", default="", help="comma-separated words for Doubao's ASR context")
     ap.add_argument("--no-hint", action="store_true")
     ap.add_argument("--no-asr", action="store_true", help="only process and save the audio")
     ap.add_argument("--repeat", type=int, default=1, help="ASR runs per take (the model varies run to run)")
@@ -293,7 +409,10 @@ def main():
                        for lo, hi in [(50, 150), (150, 300), (300, 600), (600, 1000), (1000, 2000), (2000, 3000),
                                       (3000, 4000), (4000, 5500), (5500, 7000), (7000, 8000)])
     print(f"REF speech level {ref_level:.1f} dBFS; EQ applied to TEST (dB): {eq_txt}")
-    key = None if a.no_asr else api_key()
+    global LEAD_S, GAIN_DB, TWOPASS, SPEED
+    LEAD_S, GAIN_DB, TWOPASS, SPEED = a.lead, a.gain, a.twopass, a.speed
+    HOTWORDS[:] = [w.strip() for w in a.hotwords.split(",") if w.strip()]
+    key = None if a.no_asr else doubao_key() if a.model == "doubao" else api_key()
     prompt = PROMPT if a.no_hint else PROMPT + "\n" + HINT
     rows, results = [], {v: [] for v in variants}
     for (rp, text), (tp, _) in pairs:

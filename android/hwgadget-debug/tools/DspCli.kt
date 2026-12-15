@@ -188,6 +188,16 @@ fun selftest() {
 
 fun main(args: Array<String>) {
     if (args.firstOrNull() == "--selftest") return selftest()
+    if (args.firstOrNull() == "--batch") {   // --batch list.tsv: one "in.wav<TAB>out.wav<TAB>settings" per line
+        for (line in File(args[1]).readLines().filter { it.isNotBlank() }) {
+            val (i, o, st) = line.split("\t")
+            val (pcm, rate) = readWav(File(i))
+            File(o).parentFile?.mkdirs()
+            writeWav(File(o), Dsp.Chain(rate, DspSettings.decode(st)).processAll(pcm), rate)
+        }
+        println("batch: done")
+        return
+    }
     if (args.size < 2) {
         println("DspCli in.wav out.wav [settings] | --selftest")
         return

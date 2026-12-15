@@ -113,9 +113,13 @@ data class AiConfig(
      */
     val whisperMode: String = "auto",
     val whisperHint: String = DEFAULT_WHISPER_HINT,
+    /** Who answers in Live mode: "gemini" (Gemini Live, liveModel) or "doubao" (Seeduplex, voice liveVoice). */
+    val liveProvider: String = "gemini",
+    /** Doubao's voice in Live mode (Gemini Live uses ttsVoice). */
+    val liveVoice: String = Doubao.voices.first(),
 ) {
     fun toJson(): String = JSONObject().apply {
-        put("mode", mode); put("liveModel", liveModel)
+        put("mode", mode); put("liveModel", liveModel); put("liveProvider", liveProvider); put("liveVoice", liveVoice)
         put("asrProvider", asrProvider); put("asrModel", asrModel); put("asrPrompt", asrPrompt)
         put("asrProcessed", asrProcessed)
         put("llmProvider", llmProvider); put("llmModel", llmModel); put("system", system)
@@ -127,7 +131,10 @@ data class AiConfig(
 
     val live get() = mode == "live"
 
-    fun summary() = if (live) "Gemini Live · $liveModel · $ttsVoice" else
+    fun summary() = if (live) {
+        if (liveProvider == "doubao") "豆包实时 (Seeduplex) · ${liveVoice.removeSuffix("_jupiter_bigtts")}"
+        else "Gemini Live · $liveModel · $ttsVoice"
+    } else
         "${Ai.provider(asrProvider)?.name ?: asrProvider} ASR → $llmModel" +
             if (ttsOn) " → ${Ai.provider(ttsProvider)?.name ?: ttsProvider} TTS" else ""
 
@@ -166,7 +173,9 @@ data class AiConfig(
                     j.optBoolean("stream", d.stream), j.optString("compareModels", d.compareModels),
                     j.optBoolean("ttsFallback", d.ttsFallback),
                     whisperMode = j.optString("whisperMode", d.whisperMode),
-                    whisperHint = j.optString("whisperHint", d.whisperHint))
+                    whisperHint = j.optString("whisperHint", d.whisperHint),
+                    liveProvider = j.optString("liveProvider", d.liveProvider),
+                    liveVoice = j.optString("liveVoice", d.liveVoice))
             } catch (_: Exception) {
                 AiConfig()
             }
@@ -178,7 +187,8 @@ object Ai {
     private lateinit var prefs: SharedPreferences
     private lateinit var keyPrefs: SharedPreferences
 
-    val providers: List<Provider> by lazy { listOf(Gemini.provider { key("gemini") }, AndroidTts.provider) }
+    val providers: List<Provider> by lazy { listOf(Gemini.provider { key("gemini") }, Doubao.provider { key("doubao") },
+        AndroidTts.provider) }
 
     fun provider(id: String) = providers.firstOrNull { it.id == id }
 

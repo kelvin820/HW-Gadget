@@ -44,6 +44,8 @@ fun DeviceScreen() {
     var wanted by remember { mutableStateOf(ble.isWanted) }
     var boxMic by remember { mutableStateOf(Hub.boxMic) }
     var boxAfe by remember { mutableStateOf(Hub.boxAfe) }
+    var boxAec by remember { mutableStateOf(Hub.boxAec) }
+    var callGain by remember { mutableFloatStateOf(Hub.callGainDb.toFloat()) }
     var phoneGain by remember { mutableFloatStateOf(Hub.phoneMicGainDb.toFloat()) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
@@ -72,18 +74,42 @@ fun DeviceScreen() {
         }
 
         Section("盒子端处理（在盒子上跑，录音和离线片段都套用）") {
-            Picker("麦克风", boxMic, listOf("both", "0", "1"), {
-                when (it) { "both" -> "两颗平均"; "0" -> "只用 1 号（slot 0）"; else -> "只用 2 号（slot 1）" }
+            Picker("麦克风", boxMic, listOf("board", "both", "0", "1"), {
+                when (it) { "board" -> "板子预设（1.43C：2 号）"; "both" -> "两颗平均（有梳状滤波）"; "0" -> "只用 1 号（slot 0，远）"; else -> "只用 2 号（slot 1，近嘴）" }
             }) {
                 boxMic = it
                 Hub.boxMic = it
             }
-            Picker("降噪 / 回音消除", boxAfe, listOf("default", "off", "ns", "on"), {
+            Picker("用途", Hub.boxUse, listOf("asr", "call"), {
+                if (it == "call") "通话（远程麦克风，给人听）" else "AI 对话（语音识别）"
+            }) { Hub.chooseBoxUse(it) }
+            if (Hub.boxUse == "call") {
+                Text("通话：盒子降噪固定用 NSNet2（全开），下一段录音生效。NSNet2 会把气音压小约 10 dB，" +
+                    "下面的增益补在对方听到的声音（监听）上；识别和存下的录音不受影响。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("通话增益：%+d dB".format(callGain.toInt()), style = MaterialTheme.typography.bodyLarge)
+                Slider(callGain, { callGain = Math.round(it).toFloat() }, valueRange = 0f..20f, steps = 19,
+                    onValueChangeFinished = { Hub.chooseCallGain(callGain.toInt()) })
+            } else {
+                Picker("识别用的降噪引擎（降噪打开时）", Hub.asrEngine, listOf("webrtc", "nsnet"), {
+                    if (it == "webrtc") "WebRTC（识别错字率最低）" else "NSNet2（会吃掉气音，识别不建议）"
+                }) { Hub.chooseAsrEngine(it) }
+            }
+            Picker(if (Hub.boxUse == "call") "回音消除（通话时降噪一直开）" else "降噪 / 回音消除", boxAfe, listOf("default", "off", "ns", "on"), {
                 when (it) { "default" -> "盒子预设"; "off" -> "关（原始声音）"; "ns" -> "只降噪"; else -> "降噪 + 回音消除" }
             }) {
                 boxAfe = it
                 Hub.boxAfe = it
             }
+            if (boxAfe == "on" || boxAfe == "default")
+                Picker("回音消除模式（盒子喇叭在响时才启用）", boxAec,
+                    listOf("default", "voip_low", "sr_low", "sr_high"), {
+                        when (it) { "default" -> "盒子预设"; "voip_low" -> "VoIP（消回音强，切掉 4 kHz 以上）"
+                            "sr_low" -> "SR 低运算（保留高频，几乎不消回音）"; else -> "SR 高运算（保留高频，几乎不消回音）" }
+                    }) {
+                    boxAec = it
+                    Hub.boxAec = it
+                }
             MicMeter()
             Text("即时切换（20 ms 淡入淡出）。电平是切换「之前」每颗麦克风各自的音量：用手指压住一颗，它的条会掉下去，" +
                 "就知道哪颗是 1 号。盒子重开机会回到两颗平均，App 连上时会再送一次。",
@@ -159,13 +185,7 @@ private fun MicMeter() {
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("${i + 1} 号", style = MaterialTheme.typography.bodyMedium,
                 color = if (used) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-            androidx.compose.material3.LinearProgressIndicator(
-                progress = { ((db + 80f) / 80f).coerceIn(0f, 1f) },   // -80 .. 0 dBFS
-                modifier = Modifier.weight(1f).height(10.dp),
-                color = if (used) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                drawStopIndicator = {})
-            Text("%.0f dB".format(db), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
-                modifier = Modifier.width(56.dp))
+            LevelMeter(db.toDouble(), Modifier.weight(1f), active = used)
         }
     }
     Text("差 %+.1f dB · 正在用：%s".format(l0 - l1, when (mode) { "0" -> "1 号"; "1" -> "2 号"; else -> "两颗平均" }),

@@ -51,6 +51,14 @@ class PhoneMic(ctx: Context) {
         }
     }
 
+    /** Every connected headset's call link (LE Audio or HFP), for picking one by name. */
+    fun headsets(): List<AudioDeviceInfo> = am.availableCommunicationDevices.filter {
+        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+    }
+
+    /** Whether the call link is still on dev (a headset can drop it mid-take). */
+    fun linkedTo(dev: AudioDeviceInfo) = am.communicationDevice?.id == dev.id
+
     /** Which call links the connected headset offers: (LE Audio, HFP). */
     fun links(): Pair<Boolean, Boolean> =
         (headsetDevice("le") != null) to (headsetDevice("hfp") != null)
@@ -114,13 +122,14 @@ class PhoneMic(ctx: Context) {
      * (wiredInput). False if the asked-for one isn't there.
      */
     @SuppressLint("MissingPermission")   // the caller asks for RECORD_AUDIO first
+    /** device: a particular headset (one of [headsets]) instead of the first one [headsetDevice] finds. */
     fun start(useHeadset: Boolean = false, link: String = "auto", useWired: Boolean = false,
-              gainDb: Int = 0, callFx: Boolean = false): Boolean {
+              gainDb: Int = 0, callFx: Boolean = false, device: AudioDeviceInfo? = null): Boolean {
         if (running) return true
         gain = Math.pow(10.0, gainDb / 20.0).toFloat()
         this.callFx = callFx
         fxInfo = null
-        val dev = if (useHeadset) headsetDevice(link) ?: return false else null
+        val dev = if (useHeadset) device ?: headsetDevice(link) ?: return false else null
         val win = if (useWired) wiredInput() ?: return false else null
         headset = dev != null
         wired = win != null

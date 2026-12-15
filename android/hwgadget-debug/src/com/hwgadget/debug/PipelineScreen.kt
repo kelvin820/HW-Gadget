@@ -51,7 +51,7 @@ fun PipelineScreen() {
 
         Section("模式") {
             Picker("对话方式", c.mode, listOf("cascade", "live"), {
-                if (it == "live") "Gemini Live（语音直进直出）" else "分段：ASR → LLM → TTS"
+                if (it == "live") "实时语音（直进直出）" else "分段：ASR → LLM → TTS"
             }) {
                 set(c.copy(mode = it))
                 Talk.prewarm()
@@ -61,14 +61,38 @@ fun PipelineScreen() {
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
-        if (c.live) Section("Gemini Live") {
-            ModelField("模型", c.liveModel, (LiveSession.models + fetched.filter {
-                (it.contains("live") || it.contains("native-audio")) && !it.contains("translate") &&
-                    !it.contains("transcribe")
-            }).distinct()) { set(c.copy(liveModel = it)) }
-            Picker("声音", c.ttsVoice, Ai.provider("gemini")?.voices.orEmpty()) { set(c.copy(ttsVoice = it)) }
+        if (c.live) Section("实时语音") {
+            Picker("服务", c.liveProvider, listOf("gemini", "doubao"), {
+                if (it == "doubao") "豆包实时语音 3.0（Seeduplex）" else "Gemini Live"
+            }) {
+                set(c.copy(liveProvider = it))
+                Talk.resetLive()
+            }
+            if (c.liveProvider == "doubao") {
+                Picker("声音", c.liveVoice, Doubao.voices, { v ->
+                    when (v) {
+                        "zh_female_vv_jupiter_bigtts" -> "Vivi（女）"
+                        "zh_female_xiaohe_jupiter_bigtts" -> "小何（女）"
+                        "zh_male_yunzhou_jupiter_bigtts" -> "云舟（男）"
+                        "zh_male_xiaotian_jupiter_bigtts" -> "小天（男）"
+                        else -> v
+                    }
+                }) {
+                    set(c.copy(liveVoice = it))
+                    Talk.resetLive()
+                }
+                Text("按住说话时声音即时送出，放开即判定说完（不必等静音），识别用两遍识别（气音实测错字率约 15%，" +
+                    "Gemini 约 27%）。很轻的气音偶尔会被整句忽略。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                ModelField("模型", c.liveModel, (LiveSession.models + fetched.filter {
+                    (it.contains("live") || it.contains("native-audio")) && !it.contains("translate") &&
+                        !it.contains("transcribe")
+                }).distinct()) { set(c.copy(liveModel = it)) }
+                Picker("声音", c.ttsVoice, Ai.provider("gemini")?.voices.orEmpty()) { set(c.copy(ttsVoice = it)) }
+            }
             OutlinedTextField(c.system, { set(c.copy(system = it)) }, Modifier.fillMaxWidth(),
-                label = { Text("系统提示词") }, minLines = 3, maxLines = 8)
+                label = { Text("系统提示词（新会话才生效）") }, minLines = 3, maxLines = 8)
             val outs = remember { Talk.outputs().map { it.label } }
             Picker("播放到", c.output ?: "System default", outs) {
                 set(c.copy(output = if (it == "System default") null else it))
@@ -149,7 +173,8 @@ fun PipelineScreen() {
                 fetched.addAll(it)
                 Ai.fetchedModels = it
             }
-            Text("豆包、DeepSeek、SenseVoice 之后加。", style = MaterialTheme.typography.bodySmall,
+            Text("豆包这把 key 是语音端（实时语音 3.0）：管 ASR、TTS 和实时语音；豆包的文字对话模型在火山方舟，需要另一把 key。" +
+                "DeepSeek、SenseVoice 之后加。", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 

@@ -26,7 +26,7 @@ class LiveSession(
     private val system: String,
     private val voice: String,
     private val listener: Listener,
-) {
+) : LiveLink {
     interface Listener {
         fun onInputText(text: String)
         fun onOutputText(text: String)
@@ -36,7 +36,7 @@ class LiveSession(
         fun onClosed(why: String?)
     }
 
-    @Volatile var open = true
+    @Volatile override var open = true
         private set
     @Volatile private var ready = false
     private val pending = ArrayList<String>()
@@ -45,7 +45,7 @@ class LiveSession(
     private val buf = java.io.ByteArrayOutputStream()
     private var bufRate = 16000
 
-    fun connect() {
+    override fun connect() {
         val req = Request.Builder()
             .url("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
             .header("x-goog-api-key", key)
@@ -127,10 +127,10 @@ class LiveSession(
     }
 
     /** The user starts talking (the button went down). */
-    fun activityStart() = send(JSONObject().put("realtimeInput", JSONObject().put("activityStart", JSONObject())))
+    override fun activityStart() = send(JSONObject().put("realtimeInput", JSONObject().put("activityStart", JSONObject())))
 
     /** Mic audio, any thread: 16-bit mono at rate. */
-    fun audio(pcm: ShortArray, n: Int, rate: Int) {
+    override fun audio(pcm: ShortArray, n: Int, rate: Int) {
         val msg = synchronized(buf) {
             if (rate != bufRate && buf.size() > 0) flushLocked()?.let { send(it) }
             bufRate = rate
@@ -152,12 +152,12 @@ class LiveSession(
     }
 
     /** The user stopped (the button came up): the model answers now. */
-    fun activityEnd() {
+    override fun activityEnd() {
         synchronized(buf) { flushLocked() }?.let { send(it) }
         send(JSONObject().put("realtimeInput", JSONObject().put("activityEnd", JSONObject())))
     }
 
-    fun close() {
+    override fun close() {
         ws?.close(1000, null)
         closed(null)
     }
