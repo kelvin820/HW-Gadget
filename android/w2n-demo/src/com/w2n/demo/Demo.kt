@@ -105,6 +105,102 @@ class Demo(ctx: Context) : GadgetBle.Listener {
         }
     }
 
+    // ---- target voice: the shipped one or an enrolled voiceprint (Voices.kt)
+
+    private val voices = Voices(File(app.getExternalFilesDir(null), "voices"))
+    val voiceList = mutableStateListOf<Voices.Voice>().apply { addAll(voices.list()) }
+    /** "default" = spk.bin, else a Voices id. */
+    var voiceId by mutableStateOf(prefs.getString("voice", "default")!!)
+        private set
+    val voiceName get() = voiceList.firstOrNull { it.id == voiceId }?.name ?: "預設（開發者）"
+
+    fun chooseVoice(id: String) {
+        if (recording) return
+        voiceId = if (id == "default" || voiceList.any { it.id == id }) id else "default"
+        prefs.edit().putString("voice", voiceId).apply()
+        applyVoice()
+        log("voice: $voiceName")
+    }
+
+    /** Sets the engine's target (on the engine thread, so never in the middle of a convert). */
+    private fun applyVoice() {
+        val emb = voiceList.firstOrNull { it.id == voiceId }?.emb
+        work.execute { engine?.let { it.spk = emb ?: it.defaultSpk } }
+    }
+
+    fun deleteVoice(id: String) {
+        if (recording) return
+        voices.delete(id)
+        voiceList.removeAll { it.id == id }
+        if (voiceId == id) chooseVoice("default")
+    }
+
+    val canEnroll get() = File(modelDir, Voices.ENCODER).isFile
+
+    /** Enrollment: the takes (any input, several presses) collect normal-voice speech instead of being converted. */
+    var enrolling by mutableStateOf(false)
+        private set
+    var enrollSeconds by mutableStateOf(0.0)
+        private set
+    var enrollBusy by mutableStateOf(false)
+        private set
+    private val enrollParts = ArrayList<ShortArray>()
+
+    fun startEnroll() {
+        if (recording || enrollBusy) return
+        enrollParts.clear(); enrollSeconds = 0.0; enrolling = true
+        status = "聲紋錄製：用平常的聲音（不要耳語）唸下面的文字"
+    }
+
+    fun cancelEnroll() {
+        if (enrollBusy) return
+        enrolling = false; enrollParts.clear(); enrollSeconds = 0.0; status = ""
+    }
+
+    fun undoEnrollPart() {
+        if (enrollBusy || enrollParts.isEmpty()) return
+        enrollParts.removeAt(enrollParts.size - 1)
+        enrollSeconds = enrollParts.sumOf { it.size } / 16000.0
+    }
+
+    private fun addEnrollPart(pcm16: ShortArray) {
+        val sp = Voices.speechOnly(pcm16)
+        if (sp.size < 16000) { status = "這段幾乎沒有聲音，再唸一次"; return }
+        enrollParts.add(sp)
+        enrollSeconds = enrollParts.sumOf { it.size } / 16000.0
+        status = if (enrollSeconds >= Voices.TARGET_S) "夠了，可以按「完成」" else "已收到 %.0f 秒，繼續唸".format(enrollSeconds)
+        log("enroll: +%.1f s speech (%.1f s total)".format(sp.size / 16000.0, enrollSeconds))
+    }
+
+    fun finishEnroll(name: String) {
+        if (enrollBusy || enrollSeconds < Voices.MIN_S) return
+        enrollBusy = true; status = "計算聲紋中…（載入聲紋模型要幾秒）"
+        val all = ShortArray(enrollParts.sumOf { it.size }).also { a ->
+            var k = 0
+            for (p in enrollParts) { System.arraycopy(p, 0, a, k, p.size); k += p.size }
+        }
+        val n = name.trim().ifEmpty { "聲紋 ${voiceList.size + 1}" }
+        work.execute {
+            try {
+                val t0 = System.nanoTime()
+                val emb = Voices.embed(modelDir, all, threads)
+                val ms = (System.nanoTime() - t0) / 1_000_000
+                val v = voices.save(n, emb, all)
+                val toDefault = engine?.let { Voices.cos(emb, it.defaultSpk) }
+                log("enrolled \"$n\": %.1f s speech, %d ms; cos to default %.2f".format(all.size / 16000.0, ms, toDefault ?: 0.0))
+                post {
+                    voiceList.add(v)
+                    enrolling = false; enrollBusy = false; enrollParts.clear(); enrollSeconds = 0.0
+                    chooseVoice(v.id)
+                    status = "聲紋「$n」完成（%.1f 秒），已切換成這個聲音".format(ms / 1000.0)
+                }
+            } catch (t: Throwable) {
+                log("enroll failed: $t")
+                post { enrollBusy = false; status = "聲紋計算失敗：${t.message}" }
+            }
+        }
+    }
+
     init {
         loadModel()
         if (input == Input.BOX && boxLink) connectBox()
@@ -154,6 +250,7 @@ class Demo(ctx: Context) : GadgetBle.Listener {
             try {
                 val e = W2nEngine.load(modelDir, threads)
                 engine = e
+                post { applyVoice() }
                 val ms = (System.nanoTime() - t0) / 1_000_000
                 post { modelState = "${e.label} · ${threads} 執行緒 · 載入 ${ms} ms"; modelReady = true }
                 log("model loaded in $ms ms from $modelDir")
@@ -339,7 +436,7 @@ class Demo(ctx: Context) : GadgetBle.Listener {
     /** Starts a live take if live mode is on and the model is there; true if it did. */
     private fun liveBegin(from: Input, call: Boolean): Live? {
         val e = engine ?: return null
-        if (!liveMode) return null
+        if (!liveMode || enrolling) return null
         return Live(from, call).also { live = it; it.start(e) }
     }
 
@@ -397,6 +494,7 @@ class Demo(ctx: Context) : GadgetBle.Listener {
     private fun process(pcmIn: ShortArray, rate: Int, from: Input, trimMs: Int) {
         var pcm = Audio.trimTail(pcmIn, rate, trimMs)
         pcm = Audio.resample(pcm, rate, 16000)
+        if (enrolling) { addEnrollPart(pcm); return }
         if (pcm.size < 16000 / 2) { status = "太短了（%.2f 秒），再說一次".format(pcm.size / 16000.0); return }
         val stamp = SimpleDateFormat("MMdd_HHmmss", Locale.US).format(Date())
         val src = File(takeDir, "${stamp}_${from.name.lowercase()}_src.wav")
@@ -430,7 +528,7 @@ class Demo(ctx: Context) : GadgetBle.Listener {
                 val y = if (levelMatch) Audio.matchLevel(wav, -23.0) else peakNorm(wav)
                 val out = File(take.src.path.replace("_src.wav", "_w2n.wav"))
                 Wav.write(out, Audio.toShort(y), 16000)
-                log("take ${take.id}: %.2f s converted in %d ms (RTF %.2f) · %s".format(take.seconds, ms, ms / 1000.0 / take.seconds, tm))
+                log("take ${take.id}: %.2f s converted in %d ms (RTF %.2f) · %s · voice %s".format(take.seconds, ms, ms / 1000.0 / take.seconds, tm, voiceName))
                 post {
                     take.out = out; take.convertMs = ms; take.detail = tm.toString()
                     busy = false

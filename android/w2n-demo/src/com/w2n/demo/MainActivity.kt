@@ -62,7 +62,18 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -136,7 +147,7 @@ private fun RecordingFrame(d: Demo) {
 @Composable
 private fun TakeList(d: Demo) {
     var showMore by remember { mutableStateOf(false) }
-    LazyColumn(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 16.dp),verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal = 16.dp),verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Spacer(Modifier.height(12.dp))
             Text("W2N Demo", fontSize = 26.sp, fontWeight = FontWeight.Bold)
@@ -146,6 +157,7 @@ private fun TakeList(d: Demo) {
                 color = if (d.modelReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
         }
         item { InputCard(d) }
+        item { VoiceCard(d) }
         item { OutputCard(d) }
         item { TalkArea(d) }
         if (d.takes.isNotEmpty()) item {
@@ -237,6 +249,73 @@ private fun OutputCard(d: Demo) {
                     DropdownMenuItem(text = { Text(o.label.replace("System default", "系統預設")) },
                         onClick = { d.chooseOutDevice(o.label); open = false })
                 }
+            }
+        }
+    }
+}
+
+/** About 35 s read aloud at a normal pace; varied sounds and tones, nothing that needs a particular accent. */
+private const val ENROLL_TEXT =
+    "今天早上我六點半起床，先喝了一杯溫水，再到樓下的公園走了二十分鐘。" +
+    "天氣很好，風不大，路邊的花開得正漂亮。回家以後我煮了稀飯，配上一顆荷包蛋和一點青菜。" +
+    "出門前我檢查了錢包、鑰匙和手機，順便把垃圾拿下去丟。" +
+    "公車來得有點慢，所以我打電話跟同事說會晚五分鐘到。" +
+    "下午開會的時候，我們討論了新產品的設計，還有下個月要去台中、高雄出差的行程。" +
+    "晚上回到家，我想泡個熱水澡，聽一點音樂，早點休息。"
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun VoiceCard(d: Demo) {
+    Section("目標聲音") {
+        if (!d.enrolling) {
+            var open by remember { mutableStateOf(false) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.weight(1f)) {
+                    OutlinedButton(onClick = { open = true }, enabled = !d.recording) { Text("轉成：" + d.voiceName) }
+                    DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                        DropdownMenuItem(text = { Text("預設（開發者）") }, onClick = { d.chooseVoice("default"); open = false })
+                        d.voiceList.forEach { v ->
+                            DropdownMenuItem(text = { Text("%s（%.0f 秒）".format(v.name, v.seconds)) },
+                                onClick = { d.chooseVoice(v.id); open = false })
+                        }
+                    }
+                }
+                if (d.voiceId != "default") TextButton(onClick = { d.deleteVoice(d.voiceId) }) { Text("刪除") }
+            }
+            if (d.canEnroll) FilledTonalButton(onClick = { d.startEnroll() }, enabled = !d.recording && d.modelReady) {
+                Text("錄製新聲紋")
+            } else Text("要錄聲紋，先在電腦執行 tools/push-models.ps1（含聲紋模型 spk_enc.onnx）",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            var name by remember { mutableStateOf("") }
+            Text("用平常的聲音（不要耳語），按住說話鍵唸下面這段。可以分好幾次按，累積到 %.0f 秒就夠了；輸入用上面選的（盒子／手機／耳機）。"
+                .format(Voices.TARGET_S), fontSize = 13.sp)
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp)) {
+                Text(ENROLL_TEXT, fontSize = 17.sp, lineHeight = 28.sp, modifier = Modifier.padding(12.dp))
+            }
+            LinearProgressIndicator(progress = { (d.enrollSeconds / Voices.TARGET_S).toFloat().coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth())
+            Text("已收到 %.1f 秒說話（至少 %.0f 秒，建議 %.0f 秒）".format(d.enrollSeconds, Voices.MIN_S, Voices.TARGET_S),
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // The keyboard used to cover 完成: the list shrinks above it (imePadding on TakeList), the buttons are
+            // scrolled into view once the keyboard is up, and the keyboard's own ✓ key closes it.
+            val focus = LocalFocusManager.current
+            val buttons = remember { BringIntoViewRequester() }
+            val scope = rememberCoroutineScope()
+            androidx.compose.material3.OutlinedTextField(value = name, onValueChange = { name = it.take(20) },
+                label = { Text("名稱（例如：小明）") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
+                modifier = Modifier.fillMaxWidth().onFocusChanged {
+                    if (it.isFocused) scope.launch { delay(350); buttons.bringIntoView() }
+                })
+            Row(Modifier.bringIntoViewRequester(buttons), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(onClick = { focus.clearFocus(); d.finishEnroll(name) },
+                    enabled = !d.enrollBusy && !d.recording && d.enrollSeconds >= Voices.MIN_S) {
+                    Text(if (d.enrollBusy) "計算中…" else "完成")
+                }
+                OutlinedButton(onClick = { d.undoEnrollPart() }, enabled = !d.enrollBusy && d.enrollSeconds > 0) { Text("刪掉上一段") }
+                TextButton(onClick = { d.cancelEnroll() }, enabled = !d.enrollBusy) { Text("取消") }
             }
         }
     }

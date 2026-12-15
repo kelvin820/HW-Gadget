@@ -23,7 +23,8 @@ import kotlin.math.min
  *   dit       chunks of 4 frames + 4 look-ahead, 3 mean-flow steps each, 8-frame KV cache -> mel
  *   vocoder   Vocos with ISTFT in the graph -> 16 kHz wav
  *
- * The target voice is spk.bin (the user's free.wav embedding). Not thread-safe: one convert at a time.
+ * The target voice is [spk]: spk.bin (the developer's free.wav embedding) unless an enrolled voiceprint was set
+ * (see Voices.kt). Not thread-safe: one convert at a time.
  */
 class W2nEngine private constructor(dir: File, threads: Int, spin: Boolean) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
@@ -31,7 +32,10 @@ class W2nEngine private constructor(dir: File, threads: Int, spin: Boolean) : Au
     private val asr: OrtSession
     private val dit: OrtSession
     private val voc: OrtSession
-    private val spk: FloatArray
+    /** spk.bin: the voice the model ships with. */
+    val defaultSpk: FloatArray
+    /** The target voice (256-d speaker embedding) for the next convert / Stream: defaultSpk or an enrolled one. */
+    @Volatile var spk: FloatArray
     val meta = JSONObject(File(dir, "meta.json").readText())
     private val win = meta.getInt("bn_window")
     private val stride = meta.getInt("bn_stride")
@@ -58,7 +62,8 @@ class W2nEngine private constructor(dir: File, threads: Int, spin: Boolean) : Au
         fun s(n: String) = env.createSession(File(dir, n).absolutePath, o)
         fe = s("frontend.onnx"); asr = s("asr.onnx"); dit = s("dit.onnx"); voc = s("vocoder.onnx")
         val b = File(dir, "spk.bin").readBytes()
-        spk = FloatArray(b.size / 4).also { ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(it) }
+        defaultSpk = FloatArray(b.size / 4).also { ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(it) }
+        spk = defaultSpk
     }
 
     class Timing(var fbank: Long = 0, var asr: Long = 0, var dit: Long = 0, var voc: Long = 0) {
