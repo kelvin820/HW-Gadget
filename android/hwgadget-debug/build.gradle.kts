@@ -27,6 +27,7 @@ android {
     sourceSets["main"].apply {
         manifest.srcFile("AndroidManifest.xml")
         java.setSrcDirs(listOf("src"))
+        res.setSrcDirs(listOf("res"))
     }
 
     compileOptions {

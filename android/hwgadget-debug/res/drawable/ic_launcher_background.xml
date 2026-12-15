@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Icon background: deep teal, behind the white CHANG KAI MAU logo (W2N Demo uses violet; keep them apart). -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient android:type="linear" android:angle="315"
+        android:startColor="#073B4C" android:endColor="#0E8A8A" />
+</shape>
