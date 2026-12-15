@@ -19,7 +19,8 @@ The current research focus is the ASR accuracy of **whispered Mandarin**. See
 
 ## Scope: what you may change
 
-- **Ours, change freely:** `android/hwgadget-debug/**`, `esp32/main/boot_mode.*`,
+- **Ours, change freely:** `android/hwgadget-debug/**`, `android/w2n-demo/**` (W2N Demo, a separate app: its own
+  package and code, not part of HW-Gadget), `esp32/main/boot_mode.*`,
   `esp32/devices/sdkconfig.muse-ble-debug`, `.github/README.md`, this file.
 - **Meta's, but we patched them:** keep diffs small and behind `CONFIG_MUSE_BLE_DEBUG_IMAGE` (or the 1.75C board
   check), so the Muse image behaves exactly as upstream. The full list of files is in `.github/README.md` §2.3.
